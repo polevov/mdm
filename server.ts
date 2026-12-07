@@ -441,34 +441,6 @@ app.delete('/api/devices/:id/artifacts', requireAdmin, (req, res) => {
   res.json({ ok: true, deleted: rows.length });
 });
 
-app.delete('/api/devices/:id/artifacts', requireAdmin, (req, res) => {
-  const kind = req.query.kind === 'screenshot' || req.query.kind === 'file' ? req.query.kind : null;
-  const rows = (
-    kind
-      ? db
-          .prepare('SELECT id, stored_name FROM device_artifacts WHERE device_id = ? AND kind = ?')
-          .all(req.params.id, kind)
-      : db
-          .prepare('SELECT id, stored_name FROM device_artifacts WHERE device_id = ?')
-          .all(req.params.id)
-  ) as Array<{ id: number; stored_name: string }>;
-
-  if (kind) {
-    db.prepare('DELETE FROM device_artifacts WHERE device_id = ? AND kind = ?').run(
-      req.params.id,
-      kind
-    );
-  } else {
-    db.prepare('DELETE FROM device_artifacts WHERE device_id = ?').run(req.params.id);
-  }
-
-  for (const row of rows) {
-    const fullPath = resolveConfinedArtifact(row.stored_name);
-    if (fullPath && fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
-  }
-  res.json({ ok: true, deleted: rows.length });
-});
-
 // ---- Configurations ----
 app.get('/api/configurations', requireAdmin, (req, res) => {
   res.json(listConfigurations(resolvePublicBaseUrl(req)));

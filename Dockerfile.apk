@@ -18,14 +18,14 @@ RUN mkdir -p /opt/gradle && \
     unzip -q /tmp/gradle.zip -d /opt/gradle && \
     rm /tmp/gradle.zip
 
-# Install Android Command-Line Tools, Platform 33, Build-Tools 33.0.2
+# Install Android Command-Line Tools, Platform 34, Build-Tools 34.0.0
 RUN mkdir -p ${ANDROID_SDK_ROOT}/cmdline-tools && \
     curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdline-tools.zip && \
     unzip -q /tmp/cmdline-tools.zip -d ${ANDROID_SDK_ROOT}/cmdline-tools && \
     mv ${ANDROID_SDK_ROOT}/cmdline-tools/cmdline-tools ${ANDROID_SDK_ROOT}/cmdline-tools/latest && \
     rm /tmp/cmdline-tools.zip && \
     yes | sdkmanager --licenses >/dev/null 2>&1 || true && \
-    sdkmanager "platform-tools" "platforms;android-33" "build-tools;33.0.2"
+    sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
 WORKDIR /workspace
 

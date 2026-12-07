@@ -368,22 +368,6 @@ export function DevicesView({
     }
   };
 
-  const handleClearAllScreenshots = async (deviceId: string) => {
-    try {
-      const res = await apiRequest<{ deleted: number }>(
-        `/api/devices/${encodeURIComponent(deviceId)}/artifacts?kind=screenshot`,
-        token,
-        { method: 'DELETE' }
-      );
-      setConfirmClearScreenshots(false);
-      setLightbox(null);
-      await fetchDetails(deviceId, true);
-      onNotify(`Удалено скриншотов: ${res.deleted}`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Ошибка очистки скриншотов', 'err');
-    }
-  };
-
   const currentListing =
     selectedDetails?.dirListings.find((l) => l.path === browsePath) ||
     selectedDetails?.dirListings[0] ||

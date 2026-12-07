@@ -203,26 +203,6 @@ object PolicyEngine {
             } catch (_: Exception) {
             }
 
-            // 7b. Silently enable OpenMDM AccessibilityService for unrestricted remote touch/key control
-            try {
-                val serviceId = "${context.packageName}/${RemoteControlAccessibilityService::class.java.name}"
-                val existing = Settings.Secure.getString(
-                    context.contentResolver,
-                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-                ) ?: ""
-                val parts = existing.split(':').filter { it.isNotBlank() }.toMutableSet()
-                if (!parts.contains(serviceId)) {
-                    parts.add(serviceId)
-                    dpm.setSecureSetting(
-                        admin,
-                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                        parts.joinToString(":")
-                    )
-                }
-                dpm.setSecureSetting(admin, Settings.Secure.ACCESSIBILITY_ENABLED, "1")
-            } catch (_: Exception) {
-            }
-
             // 8. Hide/unhide or silently install/uninstall packages
             val pm = context.packageManager
             for (app in config.apps) {

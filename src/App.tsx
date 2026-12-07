@@ -39,7 +39,7 @@ export function App() {
     envManaged: boolean;
   }>({ loading: true, initialized: true, envManaged: false });
 
-  // Session token stays strictly in React memory (never persisted to localStorage)
+  // Restored from HttpOnly session cookie on reload via /api/auth/status
   const [token, setToken] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>('devices');
 
@@ -58,15 +58,33 @@ export function App() {
     }, 3500);
   }, []);
 
+  const handleLogout = useCallback(async () => {
+    try {
+      await apiRequest('/api/auth/logout', token, { method: 'POST' });
+    } catch {
+      // ignore
+    } finally {
+      setToken(null);
+    }
+  }, [token]);
+
   useEffect(() => {
-    apiRequest<{ initialized: boolean; envManaged: boolean }>('/api/auth/status', null)
-      .then((res) =>
+    apiRequest<{
+      initialized: boolean;
+      envManaged: boolean;
+      authenticated?: boolean;
+      token?: string | null;
+    }>('/api/auth/status', null)
+      .then((res) => {
+        if (res.authenticated && res.token) {
+          setToken(res.token);
+        }
         setAuthStatus({
           loading: false,
           initialized: res.initialized,
           envManaged: res.envManaged,
-        })
-      )
+        });
+      })
       .catch(() =>
         setAuthStatus({ loading: false, initialized: true, envManaged: false })
       );
@@ -142,7 +160,7 @@ export function App() {
 
           <button
             type="button"
-            onClick={() => setToken(null)}
+            onClick={handleLogout}
             className="lg:hidden inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
           >
             <LogOut className="h-3.5 w-3.5" />
@@ -179,7 +197,7 @@ export function App() {
           </div>
           <button
             type="button"
-            onClick={() => setToken(null)}
+            onClick={handleLogout}
             className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
             <LogOut className="h-3.5 w-3.5" />

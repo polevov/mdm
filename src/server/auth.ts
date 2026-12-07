@@ -2,12 +2,26 @@ import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { getMeta, setMeta } from './db.ts';
 
-const SESSION_SECRET =
-  process.env.MDM_SESSION_SECRET && process.env.MDM_SESSION_SECRET.length >= 16
-    ? process.env.MDM_SESSION_SECRET
-    : crypto.randomBytes(32).toString('hex');
+const SESSION_COOKIE_NAME = 'openmdm_session';
+const SESSION_TTL_SHORT_MS = 1000 * 60 * 60 * 24; // 24 hours
+const SESSION_TTL_REMEMBER_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
 
-const SESSION_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours
+let cachedSessionSecret: string | null = null;
+
+function getSessionSecret(): string {
+  if (process.env.MDM_SESSION_SECRET && process.env.MDM_SESSION_SECRET.length >= 16) {
+    return process.env.MDM_SESSION_SECRET;
+  }
+  if (cachedSessionSecret) return cachedSessionSecret;
+
+  let stored = getMeta('session_secret');
+  if (!stored || stored.length < 32) {
+    stored = crypto.randomBytes(32).toString('hex');
+    setMeta('session_secret', stored);
+  }
+  cachedSessionSecret = stored;
+  return stored;
+}
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -54,14 +68,15 @@ export function claimInitialAdminPassword(password: string): boolean {
   return true;
 }
 
-export function createSessionToken(): string {
+export function createSessionToken(rememberMe = true): string {
+  const ttlMs = rememberMe ? SESSION_TTL_REMEMBER_MS : SESSION_TTL_SHORT_MS;
   const payload = JSON.stringify({
     role: 'admin',
-    exp: Date.now() + SESSION_TTL_MS,
+    exp: Date.now() + ttlMs,
     nonce: crypto.randomBytes(12).toString('hex'),
   });
   const encoded = Buffer.from(payload, 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSecret()).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
 }
 
@@ -70,7 +85,10 @@ export function verifySessionToken(token: string): boolean {
   const parts = token.split('.');
   if (parts.length !== 2) return false;
   const [encoded, sig] = parts;
-  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(encoded)
+    .digest('base64url');
   const a = Buffer.from(sig);
   const b = Buffer.from(expectedSig);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
@@ -86,13 +104,76 @@ export function verifySessionToken(token: string): boolean {
   }
 }
 
+export function parseCookieHeader(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  const pairs = cookieHeader.split(';');
+  for (const part of pairs) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(eq + 1).trim());
+    }
+  }
+  return null;
+}
+
+export function getSessionCookieToken(req: Request): string | null {
+  return parseCookieHeader(req.headers.cookie, SESSION_COOKIE_NAME);
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const forwarded = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || forwarded.split(',')[0].trim() === 'https';
+}
+
+export function setSessionCookie(
+  req: Request,
+  res: Response,
+  token: string,
+  rememberMe: boolean
+): void {
+  const isHttps = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (isHttps) {
+    parts.push('Secure');
+  }
+  if (rememberMe) {
+    parts.push(`Max-Age=${Math.floor(SESSION_TTL_REMEMBER_MS / 1000)}`);
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+export function clearSessionCookie(req: Request, res: Response): void {
+  const isHttps = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isHttps) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
 export function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
+  let token = header && header.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
+  if (!token) {
+    token = getSessionCookieToken(req) || '';
+  }
+  if (!token) {
     res.status(401).json({ error: 'Требуется авторизация администратора' });
     return;
   }
-  const token = header.slice('Bearer '.length).trim();
   if (!verifySessionToken(token)) {
     res.status(401).json({ error: 'Сессия недействительна или истекла' });
     return;

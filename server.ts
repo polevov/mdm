@@ -14,15 +14,20 @@ import {
   requestDeviceFsRpc,
   sendControlMessage,
 } from './src/server/remoteControl.ts';
+import { parseApkMetadata } from './src/server/apkParser.ts';
 import {
   claimInitialAdminPassword,
+  clearSessionCookie,
   createSessionToken,
   getEnrollmentToken,
+  getSessionCookieToken,
   isAdminInitialized,
   isEnvPasswordConfigured,
   requireAdmin,
+  setSessionCookie,
   verifyAdminPassword,
   verifyEnrollmentToken,
+  verifySessionToken,
 } from './src/server/auth.ts';
 import {
   ARTIFACTS_DIR,
@@ -181,17 +186,24 @@ app.get('/files/:filename', (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Admin Authentication (first-run setup + Bearer session token)
+// Admin Authentication (first-run setup + HttpOnly cookie + Bearer session token)
 // ---------------------------------------------------------------------------
-app.get('/api/auth/status', (_req, res) => {
+app.get('/api/auth/status', (req, res) => {
+  const cookieToken = getSessionCookieToken(req);
+  const valid = Boolean(cookieToken && verifySessionToken(cookieToken));
+  if (cookieToken && !valid) {
+    clearSessionCookie(req, res);
+  }
   res.json({
     initialized: isAdminInitialized(),
     envManaged: isEnvPasswordConfigured(),
+    authenticated: valid,
+    token: valid ? cookieToken : null,
   });
 });
 
 app.post('/api/auth/setup', (req, res) => {
-  const { password } = req.body as { password?: string };
+  const { password, rememberMe } = req.body as { password?: string; rememberMe?: boolean };
   if (typeof password !== 'string' || password.length < 6) {
     res.status(400).json({ error: 'Пароль администратора должен содержать минимум 6 символов' });
     return;
@@ -200,12 +212,14 @@ app.post('/api/auth/setup', (req, res) => {
     res.status(409).json({ error: 'Пароль администратора уже задан' });
     return;
   }
-  const token = createSessionToken();
+  const remember = rememberMe !== false;
+  const token = createSessionToken(remember);
+  setSessionCookie(req, res, token, remember);
   res.status(201).json({ token });
 });
 
 app.post('/api/auth/login', (req, res) => {
-  const { password } = req.body as { password?: string };
+  const { password, rememberMe } = req.body as { password?: string; rememberMe?: boolean };
   if (!isAdminInitialized()) {
     res.status(400).json({ error: 'Сначала задайте пароль администратора' });
     return;
@@ -214,8 +228,15 @@ app.post('/api/auth/login', (req, res) => {
     res.status(401).json({ error: 'Неверный пароль администратора' });
     return;
   }
-  const token = createSessionToken();
+  const remember = rememberMe !== false;
+  const token = createSessionToken(remember);
+  setSessionCookie(req, res, token, remember);
   res.json({ token });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -916,18 +937,51 @@ app.delete('/api/configurations/:id', requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
-// ---- Apps Catalog (with real APK upload + SHA-256) ----
+// ---- Apps Catalog (with real APK upload + automatic manifest parsing + SHA-256) ----
 app.get('/api/apps', requireAdmin, (req, res) => {
   res.json(listApps(resolvePublicBaseUrl(req)));
 });
 
+app.post('/api/apps/inspect-apk', requireAdmin, upload.single('apk'), (req, res) => {
+  if (!req.file) {
+    res.status(400).json({ error: 'APK-файл не передан' });
+    return;
+  }
+  try {
+    const parsed = parseApkMetadata(req.file.path);
+    if (!parsed.pkg) {
+      res.status(422).json({ error: 'Не удалось прочитать AndroidManifest.xml из APK' });
+      return;
+    }
+    res.json({
+      ...parsed,
+      fileSize: req.file.size,
+    });
+  } finally {
+    if (fs.existsSync(req.file.path)) {
+      try {
+        fs.unlinkSync(req.file.path);
+      } catch {
+        // ignore
+      }
+    }
+  }
+});
+
 app.post('/api/apps', requireAdmin, upload.single('apk'), async (req, res) => {
   const { name, pkg, versionName, versionCode, isSystem } = req.body as Record<string, string>;
-  const cleanName = (name || '').trim();
-  const cleanPkg = (pkg || '').trim();
+  const parsedApk = req.file ? parseApkMetadata(req.file.path) : null;
+
+  const fallbackStem = req.file
+    ? path.basename(req.file.originalname, path.extname(req.file.originalname)).trim()
+    : '';
+  const cleanPkg = (pkg || parsedApk?.pkg || '').trim();
+  const cleanName = (name || parsedApk?.name || fallbackStem || cleanPkg).trim();
+  const cleanVersionName = (versionName || parsedApk?.versionName || '1.0').trim();
+  const cleanVersionCode = Number(versionCode || parsedApk?.versionCode || 1);
 
   if (!cleanName || !cleanPkg || !/^[a-zA-Z0-9._-]+$/.test(cleanPkg)) {
-    if (req.file) fs.unlinkSync(req.file.path);
+    if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
     res.status(400).json({ error: 'Укажите название и корректный ID пакета (например com.example.wms)' });
     return;
   }
@@ -960,8 +1014,8 @@ app.post('/api/apps', requireAdmin, upload.single('apk'), async (req, res) => {
     `).run(
       cleanName,
       cleanPkg,
-      (versionName || '1.0').trim(),
-      Number(versionCode || 1),
+      cleanVersionName,
+      cleanVersionCode,
       systemFlag,
       fileName,
       fileSize,

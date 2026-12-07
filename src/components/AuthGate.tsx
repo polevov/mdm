@@ -11,6 +11,7 @@ interface AuthGateProps {
 export function AuthGate({ initialized, envManaged, onAuthenticated }: AuthGateProps) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -28,7 +29,7 @@ export function AuthGate({ initialized, envManaged, onAuthenticated }: AuthGateP
       const endpoint = initialized ? '/api/auth/login' : '/api/auth/setup';
       const data = await apiRequest<{ token: string }>(endpoint, null, {
         method: 'POST',
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({ password, rememberMe }),
       });
       onAuthenticated(data.token);
     } catch (err) {
@@ -97,6 +98,16 @@ export function AuthGate({ initialized, envManaged, onAuthenticated }: AuthGateP
               />
             </div>
           )}
+
+          <label className="flex items-center gap-2.5 text-xs text-slate-600 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={rememberMe}
+              onChange={(e) => setRememberMe(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600/20"
+            />
+            <span>Запомнить вход на этом компьютере (30 дней)</span>
+          </label>
 
           {error && (
             <div

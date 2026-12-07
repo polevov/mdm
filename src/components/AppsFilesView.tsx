@@ -4,6 +4,7 @@ import {
   Copy,
   Download,
   FileCode,
+  Loader2,
   Package,
   Pencil,
   Plus,
@@ -29,6 +30,8 @@ export function AppsView({ token, apps, onRefresh, onNotify }: AppsViewProps) {
   const [versionName, setVersionName] = useState('1.0');
   const [versionCode, setVersionCode] = useState('1');
   const [apkFile, setApkFile] = useState<File | null>(null);
+  const [apkInspecting, setApkInspecting] = useState(false);
+  const [apkInspectNote, setApkInspectNote] = useState<string | null>(null);
   const [removeApk, setRemoveApk] = useState(false);
   const [fileInputKey, setFileInputKey] = useState(0);
   const [submitting, setSubmitting] = useState(false);
@@ -40,6 +43,7 @@ export function AppsView({ token, apps, onRefresh, onNotify }: AppsViewProps) {
     setVersionName('1.0');
     setVersionCode('1');
     setApkFile(null);
+    setApkInspectNote(null);
     setRemoveApk(false);
     setFileInputKey((k) => k + 1);
   };
@@ -51,9 +55,78 @@ export function AppsView({ token, apps, onRefresh, onNotify }: AppsViewProps) {
     setVersionName(app.versionName || '1.0');
     setVersionCode(String(app.versionCode || 1));
     setApkFile(null);
+    setApkInspectNote(null);
     setRemoveApk(false);
     setFileInputKey((k) => k + 1);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleApkSelected = async (file: File | null) => {
+    setApkFile(file);
+    setApkInspectNote(null);
+    if (!file) return;
+    setRemoveApk(false);
+
+    setApkInspecting(true);
+    try {
+      const fd = new FormData();
+      fd.append('apk', file);
+      const meta = await apiRequest<{
+        pkg: string | null;
+        name: string | null;
+        versionName: string | null;
+        versionCode: number | null;
+      }>('/api/apps/inspect-apk', token, {
+        method: 'POST',
+        body: fd,
+      });
+
+      const fileStem = file.name.replace(/\.apk$/i, '').replace(/[_-]+/g, ' ').trim();
+      const extractedName = (meta.name || '').trim() || fileStem;
+      const extractedPkg = (meta.pkg || '').trim();
+      const extractedVerName = (meta.versionName || '').trim();
+      const extractedVerCode = meta.versionCode ? String(meta.versionCode) : '';
+
+      if (editingApp) {
+        if (extractedVerName) setVersionName(extractedVerName);
+        if (extractedVerCode) setVersionCode(extractedVerCode);
+        if (extractedPkg && !pkg.trim()) setPkg(extractedPkg);
+        if (extractedName && !name.trim()) setName(extractedName);
+        if (extractedPkg && pkg.trim() && extractedPkg !== pkg.trim()) {
+          setApkInspectNote(
+            `Внимание: в APK указан пакет ${extractedPkg}, а в карточке — ${pkg.trim()}`
+          );
+        } else {
+          setApkInspectNote(
+            `Считано из APK: v${extractedVerName || versionName} (${extractedVerCode || versionCode})`
+          );
+        }
+      } else {
+        if (extractedName) setName(extractedName);
+        if (extractedPkg) setPkg(extractedPkg);
+        if (extractedVerName) setVersionName(extractedVerName);
+        if (extractedVerCode) setVersionCode(extractedVerCode);
+        setApkInspectNote(
+          `Автозаполнено из APK: ${extractedPkg || 'пакет не найден'}${
+            extractedVerName ? ` · v${extractedVerName}` : ''
+          }${extractedVerCode ? ` (${extractedVerCode})` : ''}`
+        );
+      }
+
+      onNotify(`Данные считаны из APK${extractedPkg ? `: ${extractedPkg}` : ''}`);
+    } catch (err) {
+      const fileStem = file.name.replace(/\.apk$/i, '').replace(/[_-]+/g, ' ').trim();
+      if (!editingApp && !name.trim() && fileStem) {
+        setName(fileStem);
+      }
+      setApkInspectNote('Не удалось автоматически прочитать манифест — заполните поля вручную');
+      onNotify(
+        err instanceof Error ? err.message : 'Не удалось прочитать метаданные APK',
+        'err'
+      );
+    } finally {
+      setApkInspecting(false);
+    }
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -162,6 +235,58 @@ export function AppsView({ token, apps, onRefresh, onNotify }: AppsViewProps) {
           )}
         </div>
 
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-4 py-3">
+          <label className="inline-flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer">
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 font-medium hover:bg-slate-100">
+              {apkInspecting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" />
+              ) : (
+                <Upload className="h-3.5 w-3.5 text-slate-600" />
+              )}
+              <span>
+                {apkInspecting
+                  ? 'Чтение манифеста APK...'
+                  : apkFile
+                    ? apkFile.name
+                    : editingApp?.fileName
+                      ? 'Заменить .apk (автообновление версии)'
+                      : 'Выбрать .apk — поля заполнятся автоматически'}
+              </span>
+            </span>
+            <input
+              key={fileInputKey}
+              type="file"
+              accept=".apk,application/vnd.android.package-archive"
+              className="sr-only"
+              onChange={(e) => {
+                const file = e.target.files?.[0] || null;
+                void handleApkSelected(file);
+              }}
+            />
+            {apkFile && (
+              <span className="font-mono text-slate-500 tabular-nums">
+                {formatBytes(apkFile.size)}
+              </span>
+            )}
+          </label>
+
+          {apkInspectNote && (
+            <span className="text-xs font-medium text-slate-700">{apkInspectNote}</span>
+          )}
+
+          {editingApp?.fileName && !apkFile && (
+            <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={removeApk}
+                onChange={(e) => setRemoveApk(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-blue-600"
+              />
+              <span>Открепить текущий APK ({formatBytes(editingApp.fileSize)})</span>
+            </label>
+          )}
+        </div>
+
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div className="space-y-1">
             <label className="block text-xs font-medium text-slate-600">Название</label>
@@ -214,75 +339,30 @@ export function AppsView({ token, apps, onRefresh, onNotify }: AppsViewProps) {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-100 pt-4">
-          <div className="flex flex-wrap items-center gap-4">
-            <label className="inline-flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer">
-              <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 font-medium hover:bg-slate-100">
-                <Upload className="h-3.5 w-3.5 text-slate-600" />
-                <span>
-                  {apkFile
-                    ? apkFile.name
-                    : editingApp?.fileName
-                      ? 'Заменить .apk (текущий сохранится, если не выбирать)'
-                      : 'Выбрать .apk (необязательно для системных)'}
-                </span>
-              </span>
-              <input
-                key={fileInputKey}
-                type="file"
-                accept=".apk,application/vnd.android.package-archive"
-                className="sr-only"
-                onChange={(e) => {
-                  const file = e.target.files?.[0] || null;
-                  setApkFile(file);
-                  if (file) setRemoveApk(false);
-                }}
-              />
-              {apkFile && (
-                <span className="font-mono text-slate-500 tabular-nums">
-                  {formatBytes(apkFile.size)}
-                </span>
-              )}
-            </label>
-
-            {editingApp?.fileName && !apkFile && (
-              <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={removeApk}
-                  onChange={(e) => setRemoveApk(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 text-blue-600"
-                />
-                <span>Открепить текущий APK ({formatBytes(editingApp.fileSize)})</span>
-              </label>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {editingApp && (
-              <button
-                type="button"
-                onClick={resetForm}
-                className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                Отмена
-              </button>
-            )}
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 pt-4">
+          {editingApp && (
             <button
-              type="submit"
-              disabled={submitting}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+              type="button"
+              onClick={resetForm}
+              className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
-              {editingApp ? <Save className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
-              <span>
-                {submitting
-                  ? 'Сохранение...'
-                  : editingApp
-                    ? 'Сохранить изменения'
-                    : 'Сохранить в каталог'}
-              </span>
+              Отмена
             </button>
-          </div>
+          )}
+          <button
+            type="submit"
+            disabled={submitting || apkInspecting}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {editingApp ? <Save className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+            <span>
+              {submitting
+                ? 'Сохранение...'
+                : editingApp
+                  ? 'Сохранить изменения'
+                  : 'Сохранить в каталог'}
+            </span>
+          </button>
         </div>
       </form>
 

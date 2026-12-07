@@ -798,8 +798,9 @@ object PolicyEngine {
         admin: ComponentName,
         pkg: String
     ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         try {
-            val current = dpm.getLockTaskPackages(admin)?.toMutableSet() ?: mutableSetOf()
+            val current = dpm.getLockTaskPackages(admin).toMutableSet()
             if (current.add(pkg)) {
                 dpm.setLockTaskPackages(admin, current.toTypedArray())
             }

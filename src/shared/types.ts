@@ -132,7 +132,8 @@ export type RemoteControlInputEvent =
   | { type: 'swipe'; x1: number; y1: number; x2: number; y2: number; durationMs?: number }
   | { type: 'key'; action: 'BACK' | 'HOME' | 'RECENTS' | 'NOTIFICATIONS' | 'POWER_DIALOG' }
   | { type: 'text'; text: string }
-  | { type: 'quality'; fps: number; jpegQuality: number; maxWidth: number };
+  | { type: 'quality'; fps: number; jpegQuality: number; maxWidth: number }
+  | { type: 'openAccessibility' };
 
 export interface DeviceCommand {
   id: number;

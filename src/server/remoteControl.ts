@@ -15,6 +15,45 @@ interface AgentStatusPayload {
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const ALLOWED_KEYS = new Set(['BACK', 'HOME', 'RECENTS', 'NOTIFICATIONS', 'POWER_DIALOG']);
 
+// Module-level socket registries so HTTP routes can trigger instant pushes to connected TSDs
+const controlSockets = new Map<string, WebSocket>();
+const agentStreamSockets = new Map<string, WebSocket>();
+const agentLastStatus = new Map<string, AgentStatusPayload>();
+const adminWatchers = new Map<string, Set<WebSocket>>();
+
+function sendJson(ws: WebSocket | undefined, data: Record<string, unknown>): boolean {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(data));
+    return true;
+  }
+  return false;
+}
+
+export function pushSyncToDevice(deviceId: string): boolean {
+  return sendJson(controlSockets.get(deviceId), { type: 'sync' });
+}
+
+export function pushSyncToDevices(deviceIds: string[]): number {
+  let sent = 0;
+  for (const id of deviceIds) {
+    if (pushSyncToDevice(id)) sent++;
+  }
+  return sent;
+}
+
+export function pushCommandToDevice(deviceId: string, command: string): boolean {
+  const ws = controlSockets.get(deviceId);
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  if (command === 'START_REMOTE_CONTROL') {
+    return sendJson(ws, { type: 'start_remote' });
+  }
+  if (command === 'STOP_REMOTE_CONTROL') {
+    sendJson(agentStreamSockets.get(deviceId), { type: 'stop' });
+    return sendJson(ws, { type: 'stop_remote' });
+  }
+  return sendJson(ws, { type: 'command', command });
+}
+
 function clampUnit(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
   return Math.max(0, Math.min(1, value));
@@ -77,10 +116,17 @@ function sanitizeInputCommand(raw: unknown): Record<string, unknown> | null {
     return { type: 'quality', fps, jpegQuality, maxWidth };
   }
 
+  if (type === 'openAccessibility') {
+    return { type: 'openAccessibility' };
+  }
+
   return null;
 }
 
-function queueCommandIfNotPending(deviceId: string, command: 'START_REMOTE_CONTROL' | 'STOP_REMOTE_CONTROL'): void {
+function queueCommandIfNotPending(
+  deviceId: string,
+  command: 'START_REMOTE_CONTROL' | 'STOP_REMOTE_CONTROL'
+): void {
   const existing = db
     .prepare(
       "SELECT id FROM device_commands WHERE device_id = ? AND command = ? AND status = 'pending' LIMIT 1"
@@ -99,16 +145,6 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
     maxPayload: MAX_FRAME_BYTES,
   });
 
-  const agentSockets = new Map<string, WebSocket>();
-  const agentLastStatus = new Map<string, AgentStatusPayload>();
-  const adminWatchers = new Map<string, Set<WebSocket>>();
-
-  function sendJson(ws: WebSocket, data: Record<string, unknown>): void {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(data));
-    }
-  }
-
   function broadcastToAdmins(deviceId: string, data: Record<string, unknown>): void {
     const watchers = adminWatchers.get(deviceId);
     if (!watchers) return;
@@ -124,15 +160,74 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
     const watchers = adminWatchers.get(deviceId);
     if (!watchers || watchers.size === 0) return;
     for (const adminWs of watchers) {
-      // Drop frame for slow admin browser sockets to keep latency minimal
       if (adminWs.readyState === WebSocket.OPEN && adminWs.bufferedAmount < 1024 * 1024) {
         adminWs.send(frameBuffer, { binary: true });
       }
     }
   }
 
-  function handleAgentConnection(ws: WebSocket, deviceId: string): void {
-    const prev = agentSockets.get(deviceId);
+  // Always-on lightweight control channel: server pushes sync/commands/remote-start instantly to TSD
+  function handleAgentControlConnection(ws: WebSocket, deviceId: string): void {
+    const prev = controlSockets.get(deviceId);
+    if (prev && prev !== ws) {
+      try {
+        prev.close(1000, 'Replaced by new control socket');
+      } catch {
+        // ignore
+      }
+    }
+
+    controlSockets.set(deviceId, ws);
+    try {
+      db.prepare("UPDATE devices SET last_seen_at = datetime('now') WHERE id = ?").run(deviceId);
+    } catch {
+      // ignore
+    }
+
+    // If an admin is already waiting for remote screen of this device, start immediately
+    const watchers = adminWatchers.get(deviceId);
+    if (watchers && watchers.size > 0 && !agentStreamSockets.has(deviceId)) {
+      sendJson(ws, { type: 'start_remote' });
+    }
+
+    ws.on('pong', () => {
+      try {
+        db.prepare("UPDATE devices SET last_seen_at = datetime('now') WHERE id = ?").run(deviceId);
+      } catch {
+        // ignore
+      }
+    });
+
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      try {
+        const msg = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          sendJson(ws, { type: 'pong' });
+          db.prepare("UPDATE devices SET last_seen_at = datetime('now') WHERE id = ?").run(deviceId);
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    ws.on('close', () => {
+      if (controlSockets.get(deviceId) === ws) {
+        controlSockets.delete(deviceId);
+      }
+    });
+
+    ws.on('error', () => {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    });
+  }
+
+  function handleAgentStreamConnection(ws: WebSocket, deviceId: string): void {
+    const prev = agentStreamSockets.get(deviceId);
     if (prev && prev !== ws) {
       try {
         prev.close(1000, 'Replaced by new agent session');
@@ -141,10 +236,9 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
       }
     }
 
-    agentSockets.set(deviceId, ws);
+    agentStreamSockets.set(deviceId, ws);
     broadcastToAdmins(deviceId, { type: 'session', agentConnected: true, deviceId });
 
-    // If admins are already waiting for this device, start stream immediately
     const watchers = adminWatchers.get(deviceId);
     if (watchers && watchers.size > 0) {
       sendJson(ws, { type: 'quality', fps: 4, jpegQuality: 65, maxWidth: 720 });
@@ -183,8 +277,8 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
     });
 
     ws.on('close', () => {
-      if (agentSockets.get(deviceId) === ws) {
-        agentSockets.delete(deviceId);
+      if (agentStreamSockets.get(deviceId) === ws) {
+        agentStreamSockets.delete(deviceId);
         agentLastStatus.delete(deviceId);
         broadcastToAdmins(deviceId, { type: 'session', agentConnected: false, deviceId });
       }
@@ -219,7 +313,11 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
       }
 
       if (!authenticated) {
-        if (parsed.type === 'auth' && typeof parsed.token === 'string' && verifySessionToken(parsed.token)) {
+        if (
+          parsed.type === 'auth' &&
+          typeof parsed.token === 'string' &&
+          verifySessionToken(parsed.token)
+        ) {
           authenticated = true;
           clearTimeout(authTimeout);
 
@@ -230,9 +328,12 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
           }
           watchers.add(ws);
 
-          const agentWs = agentSockets.get(deviceId);
+          const agentWs = agentStreamSockets.get(deviceId);
           const agentConnected = Boolean(agentWs && agentWs.readyState === WebSocket.OPEN);
-          sendJson(ws, { type: 'auth_ok', deviceId, agentConnected });
+          const controlConnected = Boolean(
+            controlSockets.get(deviceId)?.readyState === WebSocket.OPEN
+          );
+          sendJson(ws, { type: 'auth_ok', deviceId, agentConnected, controlConnected });
 
           const lastStatus = agentLastStatus.get(deviceId);
           if (lastStatus) {
@@ -240,7 +341,11 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
           }
 
           if (!agentConnected) {
-            queueCommandIfNotPending(deviceId, 'START_REMOTE_CONTROL');
+            // Try instant push over persistent control channel first; also queue fallback command
+            const pushed = sendJson(controlSockets.get(deviceId), { type: 'start_remote' });
+            if (!pushed) {
+              queueCommandIfNotPending(deviceId, 'START_REMOTE_CONTROL');
+            }
           }
         } else {
           ws.close(4003, 'Unauthorized');
@@ -251,9 +356,11 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
       const sanitized = sanitizeInputCommand(parsed);
       if (!sanitized) return;
 
-      const agentWs = agentSockets.get(deviceId);
+      const agentWs = agentStreamSockets.get(deviceId);
       if (agentWs && agentWs.readyState === WebSocket.OPEN) {
         sendJson(agentWs, sanitized);
+      } else if (sanitized.type === 'openAccessibility') {
+        sendJson(controlSockets.get(deviceId), sanitized);
       }
     });
 
@@ -265,7 +372,7 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
         watchers.delete(ws);
         if (watchers.size === 0) {
           adminWatchers.delete(deviceId);
-          const agentWs = agentSockets.get(deviceId);
+          const agentWs = agentStreamSockets.get(deviceId);
           if (agentWs && agentWs.readyState === WebSocket.OPEN) {
             sendJson(agentWs, { type: 'stop' });
           }
@@ -284,16 +391,15 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
 
   // Keepalive ping every 20s to prune broken mobile Wi-Fi sockets cleanly
   const pingInterval = setInterval(() => {
-    for (const ws of agentSockets.values()) {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.ping();
-      }
+    for (const ws of controlSockets.values()) {
+      if (ws.readyState === WebSocket.OPEN) ws.ping();
+    }
+    for (const ws of agentStreamSockets.values()) {
+      if (ws.readyState === WebSocket.OPEN) ws.ping();
     }
     for (const set of adminWatchers.values()) {
       for (const ws of set) {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.ping();
-        }
+        if (ws.readyState === WebSocket.OPEN) ws.ping();
       }
     }
   }, 20_000);
@@ -309,7 +415,7 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
       return;
     }
 
-    if (url.pathname === '/ws/remote/agent') {
+    if (url.pathname === '/ws/agent/control' || url.pathname === '/ws/remote/agent') {
       const tokenHeader =
         typeof req.headers['x-enrollment-token'] === 'string'
           ? req.headers['x-enrollment-token']
@@ -334,7 +440,11 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
       }
 
       wss.handleUpgrade(req, socket, head, (ws) => {
-        handleAgentConnection(ws, deviceIdHeader);
+        if (url.pathname === '/ws/agent/control') {
+          handleAgentControlConnection(ws, deviceIdHeader);
+        } else {
+          handleAgentStreamConnection(ws, deviceIdHeader);
+        }
       });
       return;
     }
@@ -356,7 +466,5 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
       });
       return;
     }
-
-    // Do not touch other upgrade paths
   });
 }

@@ -1,6 +1,8 @@
 package com.openmdm.launcher
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -19,8 +21,13 @@ object RemoteControlSession {
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
+    private val handler = Handler(Looper.getMainLooper())
+
     @Volatile
     private var activeSocket: WebSocket? = null
+
+    @Volatile
+    private var activeContext: Context? = null
 
     private val running = AtomicBoolean(false)
 
@@ -33,7 +40,25 @@ object RemoteControlSession {
     @Volatile
     private var targetMaxWidth = 720
 
+    private val statusHeartbeat = object : Runnable {
+        override fun run() {
+            val ctx = activeContext
+            val ws = activeSocket
+            if (running.get() && ctx != null && ws != null) {
+                sendStatus(ctx, ws)
+                handler.postDelayed(this, 4000L)
+            }
+        }
+    }
+
     fun isActive(): Boolean = running.get()
+
+    fun notifyStatusChanged(context: Context) {
+        val ws = activeSocket ?: return
+        if (running.get()) {
+            sendStatus(context.applicationContext, ws)
+        }
+    }
 
     fun start(context: Context) {
         val appCtx = context.applicationContext
@@ -42,6 +67,7 @@ object RemoteControlSession {
 
         stop()
         running.set(true)
+        activeContext = appCtx
 
         val wsBase = store.serverUrl
             .trimEnd('/')
@@ -58,6 +84,8 @@ object RemoteControlSession {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 SyncManager.sendLogAsync(appCtx, "INFO", "Сеанс удалённого управления подключён")
                 sendStatus(appCtx, webSocket)
+                handler.removeCallbacks(statusHeartbeat)
+                handler.postDelayed(statusHeartbeat, 4000L)
                 startFramePump(appCtx, webSocket)
             }
 
@@ -83,6 +111,7 @@ object RemoteControlSession {
 
     fun stop() {
         running.set(false)
+        handler.removeCallbacks(statusHeartbeat)
         ScreenCaptureService.stopLiveStream()
         val ws = activeSocket
         activeSocket = null
@@ -95,6 +124,7 @@ object RemoteControlSession {
     private fun cleanup(context: Context, socket: WebSocket) {
         if (activeSocket === socket) {
             running.set(false)
+            handler.removeCallbacks(statusHeartbeat)
             activeSocket = null
             ScreenCaptureService.stopLiveStream()
             SyncManager.sendLogAsync(context, "INFO", "Сеанс удалённого управления завершён")
@@ -122,7 +152,6 @@ object RemoteControlSession {
             fps = targetFps,
             onFrame = { jpegBytes ->
                 if (!running.get() || activeSocket !== webSocket) return@startLiveStream
-                // Skip frame if socket send queue exceeds 512 KB to keep latency low on warehouse Wi-Fi
                 if (webSocket.queueSize() < 512 * 1024) {
                     webSocket.send(ByteString.of(*jpegBytes))
                 }
@@ -177,6 +206,9 @@ object RemoteControlSession {
                     targetMaxWidth = obj.optInt("maxWidth", 720).coerceIn(320, 1080)
                     startFramePump(context, webSocket)
                     sendStatus(context, webSocket)
+                }
+                "openAccessibility" -> {
+                    PolicyEngine.openAccessibilitySettings(context)
                 }
                 "stop" -> {
                     stop()

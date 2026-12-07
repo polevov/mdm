@@ -9,6 +9,7 @@ class BootReceiver : BroadcastReceiver() {
         val action = intent.action ?: return
         if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_LOCKED_BOOT_COMPLETED) {
             SyncWorker.schedule(context)
+            ControlSocketManager.ensureConnected(context.applicationContext)
             SyncManager.syncAsync(context)
 
             val launch = Intent(context, MainActivity::class.java).apply {

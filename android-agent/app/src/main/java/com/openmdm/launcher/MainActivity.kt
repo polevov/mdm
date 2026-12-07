@@ -83,6 +83,7 @@ class MainActivity : AppCompatActivity() {
         renderUi()
 
         if (store.isConfigured()) {
+            ControlSocketManager.ensureConnected(applicationContext)
             SyncManager.syncAsync(this) { _, _ ->
                 runOnUiThread {
                     renderUi()
@@ -106,6 +107,9 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         ScreenCaptureService.setActiveActivity(this)
+        if (store.isConfigured()) {
+            ControlSocketManager.ensureConnected(applicationContext)
+        }
         renderUi()
         enforceLockTaskIfNeeded()
         handler.removeCallbacks(periodicSyncRunnable)
@@ -571,7 +575,8 @@ class MainActivity : AppCompatActivity() {
         val items = arrayOf(
             "Разблокировать ТСД и показать ВСЕ приложения",
             "Открыть системные Настройки Android",
-            if (ScreenCaptureService.isReady()) "Удалённые скриншоты: активны" else "Выдать разрешение на удалённые скриншоты",
+            if (ScreenCaptureService.isReady()) "Трансляция экрана (MediaProjection): активна" else "Выдать разрешение на экран и скриншоты",
+            if (RemoteControlAccessibilityService.isAvailable()) "Удалённое управление (Accessibility): активно" else "Включить удалённое управление (Accessibility)",
             "Изменить сервер / токен / ID",
             "Принудительная синхронизация",
             "Вернуть блокировку киоска"
@@ -590,8 +595,12 @@ class MainActivity : AppCompatActivity() {
                         unlockForAdmin(openAllApps = false)
                         ScreenCaptureActivity.requestPermission(this, captureImmediately = false)
                     }
-                    3 -> showServerConfigDialog()
-                    4 -> {
+                    3 -> {
+                        unlockForAdmin(openAllApps = false)
+                        startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }
+                    4 -> showServerConfigDialog()
+                    5 -> {
                         SyncManager.syncAsync(this) { ok, err ->
                             runOnUiThread {
                                 renderUi()
@@ -600,7 +609,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
-                    5 -> relockKiosk()
+                    6 -> relockKiosk()
                 }
             }
             .setNegativeButton("Закрыть", null)
@@ -638,6 +647,7 @@ class MainActivity : AppCompatActivity() {
                 store.adminExitActive = false
                 showAllAppsMode = false
                 renderUi()
+                ControlSocketManager.reconnect(applicationContext)
                 SyncManager.syncAsync(this) { ok, err ->
                     runOnUiThread {
                         renderUi()

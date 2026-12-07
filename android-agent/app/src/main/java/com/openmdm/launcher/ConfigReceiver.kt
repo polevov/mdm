@@ -30,6 +30,7 @@ class ConfigReceiver : BroadcastReceiver() {
         store.adminExitActive = false
 
         SyncWorker.schedule(context)
+        ControlSocketManager.reconnect(context.applicationContext)
         SyncManager.syncAsync(context)
     }
 }

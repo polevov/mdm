@@ -163,8 +163,12 @@ export function EnrollView({ token, overview, onRefresh, onNotify }: EnrollViewP
     '# 2. Назначение Device Owner (на чистом ТСД без Google-аккаунтов)',
     'adb shell dpm set-device-owner com.openmdm.launcher/.AdminReceiver',
     '',
-    '# 3. Разрешение тихих удалённых скриншотов экрана без диалога подтверждения',
+    '# 3. Права для мгновенного удалённого экрана и управления (без диалогов на ТСД)',
     'adb shell appops set com.openmdm.launcher PROJECT_MEDIA allow',
+    'adb shell appops set com.openmdm.launcher ACCESS_RESTRICTED_SETTINGS allow',
+    'adb shell pm grant com.openmdm.launcher android.permission.WRITE_SECURE_SETTINGS',
+    'adb shell settings put secure enabled_accessibility_services com.openmdm.launcher/com.openmdm.launcher.RemoteControlAccessibilityService',
+    'adb shell settings put secure accessibility_enabled 1',
     '',
     ...(deviceType === 'sunmi'
       ? [

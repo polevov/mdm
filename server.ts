@@ -5,7 +5,12 @@ import http from 'http';
 import multer from 'multer';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
-import { attachRemoteControlWs } from './src/server/remoteControl.ts';
+import {
+  attachRemoteControlWs,
+  pushCommandToDevice,
+  pushSyncToDevice,
+  pushSyncToDevices,
+} from './src/server/remoteControl.ts';
 import {
   claimInitialAdminPassword,
   createSessionToken,
@@ -297,7 +302,21 @@ app.put('/api/devices/:id', requireAdmin, (req, res) => {
     res.status(404).json({ error: 'Устройство не найдено' });
     return;
   }
-  res.json({ ok: true });
+  // Automatically push updated profile assignment to the terminal
+  const pushed = pushSyncToDevice(req.params.id);
+  if (!pushed) {
+    const hasPendingSync = db
+      .prepare("SELECT id FROM device_commands WHERE device_id = ? AND command = 'SYNC' AND status = 'pending' LIMIT 1")
+      .get(req.params.id);
+    if (!hasPendingSync) {
+      db.prepare('INSERT INTO device_commands (device_id, command, payload_json) VALUES (?, ?, ?)').run(
+        req.params.id,
+        'SYNC',
+        '{}'
+      );
+    }
+  }
+  res.json({ ok: true, instantPush: pushed });
 });
 
 app.delete('/api/devices/:id', requireAdmin, (req, res) => {
@@ -352,7 +371,8 @@ app.post('/api/devices/:id/command', requireAdmin, (req, res) => {
   db.prepare(
     'INSERT INTO device_commands (device_id, command, payload_json) VALUES (?, ?, ?)'
   ).run(req.params.id, command, JSON.stringify(safePayload));
-  res.status(201).json({ ok: true });
+  const instantPush = pushCommandToDevice(req.params.id, command);
+  res.status(201).json({ ok: true, instantPush });
 });
 
 app.get('/api/devices/:id/details', requireAdmin, (req, res) => {
@@ -582,7 +602,32 @@ app.put('/api/configurations/:id', requireAdmin, (req, res) => {
       res.status(404).json({ error: 'Конфигурация не найдена' });
       return;
     }
-    res.json(getConfigurationById(id, resolvePublicBaseUrl(req)));
+
+    // Automatically push saved configuration to all terminals assigned to this profile
+    const assignedDevices = db
+      .prepare('SELECT id FROM devices WHERE configuration_id = ?')
+      .all(id) as Array<{ id: string }>;
+    const deviceIds = assignedDevices.map((d) => d.id);
+    const instantPushCount = pushSyncToDevices(deviceIds);
+    for (const devId of deviceIds) {
+      const hasPending = db
+        .prepare("SELECT id FROM device_commands WHERE device_id = ? AND command = 'SYNC' AND status = 'pending' LIMIT 1")
+        .get(devId);
+      if (!hasPending) {
+        db.prepare('INSERT INTO device_commands (device_id, command, payload_json) VALUES (?, ?, ?)').run(
+          devId,
+          'SYNC',
+          '{}'
+        );
+      }
+    }
+
+    const updated = getConfigurationById(id, resolvePublicBaseUrl(req));
+    res.json({
+      ...updated,
+      pushedDevices: deviceIds.length,
+      instantPushCount,
+    });
   } catch {
     res.status(409).json({ error: 'Не удалось сохранить конфигурацию (проверьте уникальность имени)' });
   }
@@ -710,10 +755,132 @@ app.post('/api/apps', requireAdmin, upload.single('apk'), async (req, res) => {
       fileSize,
       sha256
     );
+    const linkedDevices = db
+      .prepare(`
+        SELECT DISTINCT d.id FROM devices d
+        JOIN config_apps ca ON ca.config_id = d.configuration_id
+        JOIN apps a ON a.id = ca.app_id
+        WHERE a.pkg = ?
+      `)
+      .all(cleanPkg) as Array<{ id: string }>;
+    pushSyncToDevices(linkedDevices.map((d) => d.id));
+
     res.status(201).json(listApps(resolvePublicBaseUrl(req)));
   } catch (err) {
     if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
     res.status(500).json({ error: err instanceof Error ? err.message : 'Ошибка сохранения приложения' });
+  }
+});
+
+app.put('/api/apps/:id', requireAdmin, upload.single('apk'), async (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db
+    .prepare('SELECT id, file_name, is_system FROM apps WHERE id = ?')
+    .get(id) as { id: number; file_name: string | null; is_system: number } | undefined;
+
+  if (!existing) {
+    if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+    res.status(404).json({ error: 'Приложение не найдено' });
+    return;
+  }
+
+  const { name, pkg, versionName, versionCode, isSystem, removeApk } = req.body as Record<
+    string,
+    string
+  >;
+  const cleanName = (name || '').trim();
+  const cleanPkg = (pkg || '').trim();
+
+  if (!cleanName || !cleanPkg || !/^[a-zA-Z0-9._-]+$/.test(cleanPkg)) {
+    if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+    res.status(400).json({ error: 'Укажите название и корректный ID пакета (например com.example.wms)' });
+    return;
+  }
+
+  let newFileName: string | null = existing.file_name;
+  let newFileSize: number | null = null;
+  let newSha256: string | null = null;
+
+  if (req.file) {
+    newFileName = req.file.filename;
+    newFileSize = req.file.size;
+    newSha256 = await computeFileSha256(req.file.path);
+  } else if (removeApk === 'true') {
+    newFileName = null;
+    newFileSize = 0;
+    newSha256 = null;
+  }
+
+  const systemFlag = newFileName ? 0 : isSystem === 'false' ? 0 : 1;
+
+  try {
+    if (req.file || removeApk === 'true') {
+      db.prepare(`
+        UPDATE apps SET
+          name = ?,
+          pkg = ?,
+          version_name = ?,
+          version_code = ?,
+          is_system = ?,
+          file_name = ?,
+          file_size = ?,
+          sha256 = ?,
+          updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        cleanName,
+        cleanPkg,
+        (versionName || '1.0').trim(),
+        Number(versionCode || 1),
+        systemFlag,
+        newFileName,
+        newFileSize ?? 0,
+        newSha256,
+        id
+      );
+
+      if (existing.file_name && existing.file_name !== newFileName) {
+        const oldFull = resolveConfinedFile(existing.file_name);
+        if (oldFull && fs.existsSync(oldFull)) fs.unlinkSync(oldFull);
+      }
+    } else {
+      db.prepare(`
+        UPDATE apps SET
+          name = ?,
+          pkg = ?,
+          version_name = ?,
+          version_code = ?,
+          is_system = ?,
+          updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        cleanName,
+        cleanPkg,
+        (versionName || '1.0').trim(),
+        Number(versionCode || 1),
+        systemFlag,
+        id
+      );
+    }
+
+    const linkedDevices = db
+      .prepare(`
+        SELECT DISTINCT d.id FROM devices d
+        JOIN config_apps ca ON ca.config_id = d.configuration_id
+        WHERE ca.app_id = ?
+      `)
+      .all(id) as Array<{ id: string }>;
+    pushSyncToDevices(linkedDevices.map((d) => d.id));
+
+    res.json(listApps(resolvePublicBaseUrl(req)));
+  } catch (err) {
+    if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+    res.status(409).json({
+      error:
+        err instanceof Error && err.message.includes('UNIQUE')
+          ? 'Приложение с таким ID пакета уже существует'
+          : 'Ошибка обновления приложения',
+    });
   }
 });
 

@@ -134,7 +134,9 @@ export function ConfigsView({
     if (!draft) return;
     setSaving(true);
     try {
-      await apiRequest(`/api/configurations/${draft.id}`, token, {
+      const saved = await apiRequest<
+        ConfigurationProfile & { pushedDevices?: number; instantPushCount?: number }
+      >(`/api/configurations/${draft.id}`, token, {
         method: 'PUT',
         body: JSON.stringify({
           name: draft.name,
@@ -169,7 +171,15 @@ export function ConfigsView({
         }),
       });
       await onRefresh();
-      onNotify('Конфигурация сохранена и готова к синхронизации');
+      const total = saved.pushedDevices ?? 0;
+      const instant = saved.instantPushCount ?? 0;
+      if (instant > 0) {
+        onNotify(`Профиль сохранён и мгновенно отправлен на ${instant} из ${total} ТСД`);
+      } else if (total > 0) {
+        onNotify(`Профиль сохранён и поставлен в очередь на ${total} ТСД`);
+      } else {
+        onNotify('Профиль сохранён');
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Ошибка сохранения', 'err');
     } finally {

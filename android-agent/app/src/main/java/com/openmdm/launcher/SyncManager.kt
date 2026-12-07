@@ -110,6 +110,7 @@ object SyncManager {
 
                 store.lastSyncAt = System.currentTimeMillis()
                 store.lastSyncError = null
+                ControlSocketManager.ensureConnected(context.applicationContext)
                 context.sendBroadcast(Intent(ACTION_STATE_UPDATED).setPackage(context.packageName))
                 Pair(true, null)
             }

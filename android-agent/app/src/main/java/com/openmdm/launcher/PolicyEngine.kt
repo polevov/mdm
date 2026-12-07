@@ -183,25 +183,12 @@ object PolicyEngine {
             } catch (_: Exception) {
             }
 
-            // 7b. Silently enable OpenMDM AccessibilityService for unrestricted remote touch/key control
+            // 7b. Enable OpenMDM AccessibilityService for remote touch/key control
             try {
-                val serviceId = "${context.packageName}/${RemoteControlAccessibilityService::class.java.name}"
-                val existing = Settings.Secure.getString(
-                    context.contentResolver,
-                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-                ) ?: ""
-                val parts = existing.split(':').filter { it.isNotBlank() }.toMutableSet()
-                if (!parts.contains(serviceId)) {
-                    parts.add(serviceId)
-                    dpm.setSecureSetting(
-                        admin,
-                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                        parts.joinToString(":")
-                    )
-                }
-                dpm.setSecureSetting(admin, Settings.Secure.ACCESSIBILITY_ENABLED, "1")
+                dpm.setPermittedAccessibilityServices(admin, null)
             } catch (_: Exception) {
             }
+            enableAccessibilityServiceIfPossible(context, dpm, admin)
 
             // 8. Hide/unhide or silently install/uninstall packages
             val pm = context.packageManager
@@ -249,6 +236,66 @@ object PolicyEngine {
 
         // 9. Synchronize managed files via SHA-256 verification
         syncManagedFiles(context, config.files)
+    }
+
+    private fun enableAccessibilityServiceIfPossible(
+        context: Context,
+        dpm: DevicePolicyManager,
+        admin: ComponentName
+    ) {
+        val serviceId = ComponentName(context, RemoteControlAccessibilityService::class.java).flattenToString()
+        val existing = try {
+            Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ) ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+        val parts = existing.split(':').filter { it.isNotBlank() }.toMutableSet()
+        val needsUpdate = !parts.contains(serviceId)
+        if (needsUpdate) {
+            parts.add(serviceId)
+        }
+        val joined = parts.joinToString(":")
+
+        // Method 1: Direct Settings.Secure (works on Android 7-14 when WRITE_SECURE_SETTINGS is granted)
+        try {
+            if (needsUpdate) {
+                Settings.Secure.putString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                    joined
+                )
+            }
+            Settings.Secure.putInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+            return
+        } catch (_: Exception) {
+        }
+
+        // Method 2: DevicePolicyManager fallback (works on older Android / certain OEM ROMs)
+        try {
+            if (needsUpdate) {
+                dpm.setSecureSetting(admin, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, joined)
+            }
+            dpm.setSecureSetting(admin, Settings.Secure.ACCESSIBILITY_ENABLED, "1")
+        } catch (_: Exception) {
+        }
+    }
+
+    fun openAccessibilitySettings(context: Context) {
+        val appCtx = context.applicationContext
+        val store = ConfigStore(appCtx)
+        store.adminExitActive = true
+        temporarilyUnlockForAdmin(appCtx)
+        appCtx.sendBroadcast(Intent(SyncManager.ACTION_STATE_UPDATED).setPackage(appCtx.packageName))
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            appCtx.startActivity(intent)
+        } catch (_: Exception) {
+        }
     }
 
     @Suppress("DEPRECATION")

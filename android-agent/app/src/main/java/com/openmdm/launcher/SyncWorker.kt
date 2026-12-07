@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit
 
 class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     override fun doWork(): Result {
+        ControlSocketManager.ensureConnected(applicationContext)
         SyncManager.syncBlocking(applicationContext)
         return Result.success()
     }

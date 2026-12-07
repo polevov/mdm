@@ -3,11 +3,15 @@ import {
   ArrowLeft,
   Bell,
   Camera,
+  Check,
+  Copy,
   Download,
   Home,
   Monitor,
   Power,
   Send,
+  Settings,
+  ShieldAlert,
   Square,
   Unplug,
 } from 'lucide-react';
@@ -40,6 +44,9 @@ const QUALITY_PRESETS: Record<
   high: { label: 'Плавно (7 FPS)', fps: 7, jpegQuality: 78, maxWidth: 960 },
 };
 
+const ADB_ACCESSIBILITY_CMD =
+  'adb shell pm grant com.openmdm.launcher android.permission.WRITE_SECURE_SETTINGS';
+
 export function RemoteControlPanel({
   deviceId,
   token,
@@ -54,6 +61,7 @@ export function RemoteControlPanel({
   const [fps, setFps] = useState(0);
   const [qualityKey, setQualityKey] = useState<QualityPresetKey>('medium');
   const [textInput, setTextInput] = useState('');
+  const [copiedAdb, setCopiedAdb] = useState(false);
   const [gestureFeedback, setGestureFeedback] = useState<{
     x: number;
     y: number;
@@ -64,6 +72,7 @@ export function RemoteControlPanel({
   const frameUrlRef = useRef<string | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const frameCounterRef = useRef(0);
+  const lastViewOnlyWarnRef = useRef(0);
   const pointerStartRef = useRef<{
     x: number;
     y: number;
@@ -71,6 +80,8 @@ export function RemoteControlPanel({
     clientY: number;
     time: number;
   } | null>(null);
+
+  const controlEnabled = Boolean(agentConnected && agentStatus?.accessibilityEnabled);
 
   const sendEvent = useCallback((event: RemoteControlInputEvent) => {
     const ws = wsRef.current;
@@ -202,6 +213,23 @@ export function RemoteControlPanel({
     });
   };
 
+  const handleOpenAccessibility = () => {
+    sendEvent({ type: 'openAccessibility' });
+    onNotify(
+      'На терминале открыт раздел «Спец. возможности» — включите службу OpenMDM для режима управления'
+    );
+  };
+
+  const handleCopyAdb = async () => {
+    try {
+      await navigator.clipboard.writeText(ADB_ACCESSIBILITY_CMD);
+      setCopiedAdb(true);
+      setTimeout(() => setCopiedAdb(false), 1800);
+    } catch {
+      onNotify('Не удалось скопировать команду', 'err');
+    }
+  };
+
   const getNormalizedCoords = (e: PointerEvent<HTMLImageElement>): { x: number; y: number } | null => {
     const img = imgRef.current;
     if (!img) return null;
@@ -237,6 +265,19 @@ export function RemoteControlPanel({
     const start = pointerStartRef.current;
     pointerStartRef.current = null;
     if (!start || !agentConnected) return;
+
+    if (agentStatus && !agentStatus.accessibilityEnabled) {
+      const now = Date.now();
+      if (now - lastViewOnlyWarnRef.current > 2500) {
+        lastViewOnlyWarnRef.current = now;
+        onNotify(
+          'Сейчас активен режим просмотра. Включите службу Accessibility на ТСД, чтобы передавать нажатия.',
+          'err'
+        );
+      }
+      return;
+    }
+
     const end = getNormalizedCoords(e);
     if (!end) return;
 
@@ -277,6 +318,10 @@ export function RemoteControlPanel({
     e.preventDefault();
     const val = textInput;
     if (!val || !agentConnected) return;
+    if (agentStatus && !agentStatus.accessibilityEnabled) {
+      onNotify('Ввод текста доступен после включения службы Accessibility на ТСД', 'err');
+      return;
+    }
     sendEvent({ type: 'text', text: val });
     setTextInput('');
   };
@@ -339,12 +384,12 @@ export function RemoteControlPanel({
                     <span
                       className={
                         agentStatus.accessibilityEnabled
-                          ? 'text-slate-700'
-                          : 'font-medium text-amber-700'
+                          ? 'font-semibold text-emerald-700'
+                          : 'font-semibold text-amber-700'
                       }
                     >
                       {agentStatus.accessibilityEnabled
-                        ? 'Касания и кнопки активны'
+                        ? 'Режим управления активен'
                         : 'Только просмотр (Accessibility выкл.)'}
                     </span>
                   </>
@@ -353,8 +398,8 @@ export function RemoteControlPanel({
             )}
           </div>
           <p className="text-[11px] text-slate-500">
-            Клик — нажатие, удержание 0.5 с — долгое нажатие, перетягивание — свайп. Служба
-            Accessibility включается автоматически на Device Owner.
+            Клик — нажатие, удержание 0.5 с — долгое нажатие, перетягивание — свайп. Подключение
+            запускается мгновенно по постоянному каналу связи.
           </p>
         </div>
 
@@ -394,6 +439,61 @@ export function RemoteControlPanel({
         </div>
       </div>
 
+      {agentConnected && agentStatus && !agentStatus.accessibilityEnabled && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50/90 p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <ShieldAlert className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="text-xs font-semibold text-amber-950">
+                  Режим управления недоступен — на ТСД не включена служба Accessibility
+                </p>
+                <p className="text-[11px] leading-relaxed text-amber-900">
+                  Android 8–14 запрещает MDM включать Accessibility без разового разрешения.
+                  Нажмите кнопку справа, чтобы открыть «Специальные возможности» прямо на терминале
+                  и включить «OpenMDM», после чего управление заработает автоматически.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleOpenAccessibility}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              <span>Открыть настройки Accessibility на ТСД</span>
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200/80 bg-white px-2.5 py-1.5">
+            <div className="min-w-0">
+              <span className="text-[11px] text-slate-500 mr-2">
+                Или выдайте право 1 раз по ADB (дальше включается само):
+              </span>
+              <code className="font-mono text-[11px] text-slate-800 break-all">
+                {ADB_ACCESSIBILITY_CMD}
+              </code>
+            </div>
+            <button
+              type="button"
+              onClick={handleCopyAdb}
+              className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0"
+            >
+              {copiedAdb ? (
+                <>
+                  <Check className="h-3 w-3 text-emerald-600" />
+                  <span>Скопировано</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3" />
+                  <span>Копировать</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="grid gap-4 lg:grid-cols-[minmax(0,360px)_1fr] items-start">
         <div className="relative mx-auto w-full max-w-[360px] rounded-xl border border-slate-300 bg-slate-950 p-2 select-none">
           {frameUrl ? (
@@ -409,7 +509,11 @@ export function RemoteControlPanel({
                   pointerStartRef.current = null;
                 }}
                 className={`block w-full h-auto max-h-[600px] object-contain touch-none ${
-                  agentConnected ? 'cursor-crosshair' : 'cursor-default opacity-80'
+                  controlEnabled
+                    ? 'cursor-crosshair'
+                    : agentConnected
+                      ? 'cursor-not-allowed'
+                      : 'cursor-default opacity-80'
                 }`}
               />
               {gestureFeedback && (
@@ -428,13 +532,13 @@ export function RemoteControlPanel({
               {connected ? (
                 <>
                   <div className="font-medium text-slate-200">
-                    Команда запуска отправлена на {deviceId}
+                    Запрос трансляции отправлен на {deviceId}
                   </div>
                   <p className="text-[11px] leading-relaxed text-slate-400">
-                    Терминал подключит видеопоток автоматически на ближайшем цикле синхронизации.
-                    Если ранее не выдавалось разрешение MediaProjection, подтвердите его один раз на
-                    экране ТСД (или выполните команду <code className="font-mono">appops</code> по
-                    ADB).
+                    Если агент обновлён и в сети, видеопоток подключится автоматически за 1–2
+                    секунды без нажатия «Обновить» на ТСД. При первом запуске без команды{' '}
+                    <code className="font-mono">appops PROJECT_MEDIA</code> подтвердите диалог
+                    записи экрана на терминале.
                   </p>
                 </>
               ) : (
@@ -462,7 +566,7 @@ export function RemoteControlPanel({
                   <button
                     key={btn.action}
                     type="button"
-                    disabled={!agentConnected}
+                    disabled={!controlEnabled}
                     onClick={() => sendEvent({ type: 'key', action: btn.action })}
                     className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-45 cursor-pointer disabled:cursor-default"
                   >
@@ -486,13 +590,17 @@ export function RemoteControlPanel({
                 type="text"
                 value={textInput}
                 onChange={(e) => setTextInput(e.target.value)}
-                disabled={!agentConnected}
-                placeholder="Сначала кликните в поле ввода на экране ТСД..."
+                disabled={!controlEnabled}
+                placeholder={
+                  controlEnabled
+                    ? 'Сначала кликните в поле ввода на экране ТСД...'
+                    : 'Доступно после включения Accessibility на ТСД'
+                }
                 className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-blue-600 focus:outline-none disabled:bg-slate-50"
               />
               <button
                 type="submit"
-                disabled={!agentConnected || !textInput}
+                disabled={!controlEnabled || !textInput}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-45 cursor-pointer disabled:cursor-default whitespace-nowrap"
               >
                 <Send className="h-3.5 w-3.5" />

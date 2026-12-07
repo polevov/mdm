@@ -21,6 +21,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        RemoteControlSession.notifyStatusChanged(this)
         SyncManager.sendLogAsync(this, "INFO", "Служба удалённого управления (Accessibility) активна")
     }
 
@@ -35,6 +36,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         if (instance === this) {
             instance = null
+            RemoteControlSession.notifyStatusChanged(this)
         }
         super.onDestroy()
     }

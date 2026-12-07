@@ -1,0 +1,34 @@
+services:
+  mdm-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: openmdm-server
+    restart: unless-stopped
+    ports:
+      - "${MDM_PORT:-7000}:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - MDM_DATA_DIR=/app/data
+      - MDM_PUBLIC_URL=${MDM_PUBLIC_URL:-}
+      - MDM_ADMIN_PASSWORD=${MDM_ADMIN_PASSWORD:-}
+      - MDM_ENROLLMENT_TOKEN=${MDM_ENROLLMENT_TOKEN:-}
+      - MDM_SESSION_SECRET=${MDM_SESSION_SECRET:-}
+    volumes:
+      - ./data:/app/data
+
+  apk-builder:
+    profiles: ["build-apk"]
+    build:
+      context: .
+      dockerfile: Dockerfile.apk
+    container_name: openmdm-apk-builder
+    volumes:
+      - ./android-agent:/workspace
+      - ./data/files:/output
+      - ./data/keystore:/keystore
+      - openmdm-gradle-cache:/root/.gradle
+
+volumes:
+  openmdm-gradle-cache:

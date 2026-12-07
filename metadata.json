@@ -1,0 +1,6 @@
+{
+  "name": "Шпаргалка Sunmi L2s + Headwind MDM",
+  "description": "Памятка по настройке терминалов Sunmi L2s в режиме Device Owner с рабочим столом Headwind MDM.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

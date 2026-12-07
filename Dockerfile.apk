@@ -1,0 +1,89 @@
+FROM eclipse-temurin:17-jdk-jammy
+
+ENV ANDROID_SDK_ROOT=/opt/android-sdk
+ENV ANDROID_HOME=/opt/android-sdk
+ENV GRADLE_VERSION=8.5
+ENV PATH="${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin:${ANDROID_SDK_ROOT}/platform-tools:/opt/gradle/gradle-${GRADLE_VERSION}/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    unzip \
+    openssl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Gradle 8.5
+RUN mkdir -p /opt/gradle && \
+    curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip && \
+    unzip -q /tmp/gradle.zip -d /opt/gradle && \
+    rm /tmp/gradle.zip
+
+# Install Android Command-Line Tools, Platform 33, Build-Tools 33.0.2
+RUN mkdir -p ${ANDROID_SDK_ROOT}/cmdline-tools && \
+    curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdline-tools.zip && \
+    unzip -q /tmp/cmdline-tools.zip -d ${ANDROID_SDK_ROOT}/cmdline-tools && \
+    mv ${ANDROID_SDK_ROOT}/cmdline-tools/cmdline-tools ${ANDROID_SDK_ROOT}/cmdline-tools/latest && \
+    rm /tmp/cmdline-tools.zip && \
+    yes | sdkmanager --licenses >/dev/null 2>&1 || true && \
+    sdkmanager "platform-tools" "platforms;android-33" "build-tools;33.0.2"
+
+WORKDIR /workspace
+
+RUN cat <<'EOF' > /usr/local/bin/build-openmdm-apk.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p /output /keystore
+
+KEYSTORE_PATH="/keystore/openmdm-release.jks"
+PASS_FILE="/keystore/.keystore.pass"
+
+if [ ! -f "$KEYSTORE_PATH" ]; then
+  echo "[OpenMDM] Generating persistent release signing keystore..."
+  KS_PASS="${KEYSTORE_PASSWORD:-$(openssl rand -hex 16)}"
+  printf '%s' "$KS_PASS" > "$PASS_FILE"
+  chmod 600 "$PASS_FILE"
+  keytool -genkeypair -v \
+    -keystore "$KEYSTORE_PATH" \
+    -alias openmdm \
+    -keyalg RSA \
+    -keysize 2048 \
+    -validity 10000 \
+    -storepass "$KS_PASS" \
+    -keypass "$KS_PASS" \
+    -dname "CN=OpenMDM, OU=Warehouse, O=OpenMDM, L=Local, ST=Local, C=RU"
+else
+  if [ -n "${KEYSTORE_PASSWORD:-}" ]; then
+    KS_PASS="$KEYSTORE_PASSWORD"
+  elif [ -f "$PASS_FILE" ]; then
+    KS_PASS="$(cat "$PASS_FILE")"
+  else
+    echo "[OpenMDM] ERROR: Keystore exists but KEYSTORE_PASSWORD or $PASS_FILE is missing." >&2
+    exit 1
+  fi
+fi
+
+export KEYSTORE_PATH="$KEYSTORE_PATH"
+export KEYSTORE_PASSWORD="$KS_PASS"
+export KEY_ALIAS="openmdm"
+export KEY_PASSWORD="$KS_PASS"
+
+echo "[OpenMDM] Building signed release APK..."
+gradle assembleRelease --no-daemon
+
+APK_SRC="/workspace/app/build/outputs/apk/release/app-release.apk"
+APK_DST="/output/openmdm-launcher.apk"
+cp "$APK_SRC" "$APK_DST"
+
+SHA256_B64URL=$(openssl dgst -sha256 -binary "$APK_DST" | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+echo ""
+echo "================================================================"
+echo "  OpenMDM APK успешно собран и подписан!"
+echo "  Файл:     ./data/files/openmdm-launcher.apk"
+echo "  Checksum: $SHA256_B64URL"
+echo "================================================================"
+EOF
+
+RUN chmod +x /usr/local/bin/build-openmdm-apk.sh
+
+CMD ["/usr/local/bin/build-openmdm-apk.sh"]

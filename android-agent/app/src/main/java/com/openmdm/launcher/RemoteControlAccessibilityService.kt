@@ -1,0 +1,140 @@
+package com.openmdm.launcher
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Path
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+
+class RemoteControlAccessibilityService : AccessibilityService() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        SyncManager.sendLogAsync(this, "INFO", "Служба удалённого управления (Accessibility) активна")
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // No passive event scraping needed; service is used purely for admin remote input injection
+    }
+
+    override fun onInterrupt() {
+        // No-op
+    }
+
+    override fun onDestroy() {
+        if (instance === this) {
+            instance = null
+        }
+        super.onDestroy()
+    }
+
+    private fun screenMetrics(): Pair<Float, Float> {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(dm)
+        return Pair(dm.widthPixels.coerceAtLeast(1).toFloat(), dm.heightPixels.coerceAtLeast(1).toFloat())
+    }
+
+    fun performTap(normX: Double, normY: Double) {
+        val (w, h) = screenMetrics()
+        val x = (normX.coerceIn(0.0, 1.0) * w).toFloat().coerceIn(1f, w - 1f)
+        val y = (normY.coerceIn(0.0, 1.0) * h).toFloat().coerceIn(1f, h - 1f)
+        mainHandler.post {
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        }
+    }
+
+    fun performLongPress(normX: Double, normY: Double, durationMs: Long = 650L) {
+        val (w, h) = screenMetrics()
+        val x = (normX.coerceIn(0.0, 1.0) * w).toFloat().coerceIn(1f, w - 1f)
+        val y = (normY.coerceIn(0.0, 1.0) * h).toFloat().coerceIn(1f, h - 1f)
+        val dur = durationMs.coerceIn(250L, 3000L)
+        mainHandler.post {
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        }
+    }
+
+    fun performSwipe(normX1: Double, normY1: Double, normX2: Double, normY2: Double, durationMs: Long = 280L) {
+        val (w, h) = screenMetrics()
+        val x1 = (normX1.coerceIn(0.0, 1.0) * w).toFloat().coerceIn(1f, w - 1f)
+        val y1 = (normY1.coerceIn(0.0, 1.0) * h).toFloat().coerceIn(1f, h - 1f)
+        val x2 = (normX2.coerceIn(0.0, 1.0) * w).toFloat().coerceIn(1f, w - 1f)
+        val y2 = (normY2.coerceIn(0.0, 1.0) * h).toFloat().coerceIn(1f, h - 1f)
+        val dur = durationMs.coerceIn(60L, 2000L)
+        mainHandler.post {
+            val path = Path().apply {
+                moveTo(x1, y1)
+                lineTo(x2, y2)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        }
+    }
+
+    fun performNavAction(action: String) {
+        val globalAction = when (action.uppercase()) {
+            "BACK" -> GLOBAL_ACTION_BACK
+            "HOME" -> GLOBAL_ACTION_HOME
+            "RECENTS" -> GLOBAL_ACTION_RECENTS
+            "NOTIFICATIONS" -> GLOBAL_ACTION_NOTIFICATIONS
+            "POWER_DIALOG" -> GLOBAL_ACTION_POWER_DIALOG
+            else -> return
+        }
+        mainHandler.post {
+            performGlobalAction(globalAction)
+        }
+    }
+
+    fun inputText(text: String) {
+        if (text.isEmpty()) return
+        mainHandler.post {
+            try {
+                val root = rootInActiveWindow
+                val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                if (focused != null) {
+                    val existing = focused.text?.toString() ?: ""
+                    val args = Bundle().apply {
+                        putCharSequence(
+                            AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                            existing + text
+                        )
+                    }
+                    val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    if (!ok) {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("openmdm", text))
+                        focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    companion object {
+        @Volatile
+        var instance: RemoteControlAccessibilityService? = null
+            private set
+
+        fun isAvailable(): Boolean = instance != null
+    }
+}

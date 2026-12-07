@@ -1,0 +1,684 @@
+package com.openmdm.launcher
+
+import android.Manifest
+import android.app.PendingIntent
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
+import android.net.wifi.WifiConfiguration
+import android.net.wifi.WifiEnterpriseConfig
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSuggestion
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
+import androidx.core.content.pm.PackageInfoCompat
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.util.concurrent.TimeUnit
+
+object PolicyEngine {
+
+    // Critical safety guard: never hide or uninstall system packages that cause Android 9 / SunmiOS bootloops
+    private val PROTECTED_PACKAGES = setOf(
+        "com.android.settings",
+        "com.sunmi.usercenter",
+        "com.android.systemui",
+        "com.openmdm.launcher",
+        "com.android.phone",
+        "android"
+    )
+
+    private val MANAGED_RESTRICTIONS = listOf(
+        "no_safe_boot",
+        "no_factory_reset",
+        "no_add_user",
+        "no_modify_accounts",
+        "no_config_date_time",
+        "no_config_wifi",
+        "no_config_bluetooth",
+        "no_config_tethering",
+        "no_config_vpn",
+        "no_config_mobile_networks",
+        "no_usb_file_transfer",
+        "no_mount_physical_media",
+        "no_uninstall_apps",
+        "no_install_unknown_sources",
+        "no_debugging_features"
+    )
+
+    private val downloadClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .build()
+
+    fun isDeviceOwner(context: Context): Boolean {
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        return dpm.isDeviceOwnerApp(context.packageName)
+    }
+
+    fun adminComponent(context: Context): ComponentName =
+        ComponentName(context.applicationContext, AdminReceiver::class.java)
+
+    fun temporarilyUnlockForAdmin(context: Context) {
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        if (!dpm.isDeviceOwnerApp(context.packageName)) return
+        val admin = adminComponent(context)
+
+        try {
+            dpm.setStatusBarDisabled(admin, false)
+        } catch (_: Exception) {
+        }
+
+        for (key in MANAGED_RESTRICTIONS) {
+            try {
+                dpm.clearUserRestriction(admin, key)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun applyConfiguration(context: Context, config: RemoteConfig, store: ConfigStore) {
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        val admin = adminComponent(context)
+        val isOwner = dpm.isDeviceOwnerApp(context.packageName)
+        val adminExit = store.adminExitActive
+
+        if (isOwner) {
+            // 1. Grant own storage permissions silently for file management & sync
+            grantRuntimePermissionQuietly(dpm, admin, context.packageName, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            grantRuntimePermissionQuietly(dpm, admin, context.packageName, Manifest.permission.READ_EXTERNAL_STORAGE)
+
+            // 2. Pin OpenMDM as persistent HOME launcher
+            try {
+                val homeFilter = IntentFilter(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addCategory(Intent.CATEGORY_DEFAULT)
+                }
+                dpm.addPersistentPreferredActivity(
+                    admin,
+                    homeFilter,
+                    ComponentName(context.packageName, MainActivity::class.java.name)
+                )
+            } catch (e: Exception) {
+                SyncManager.sendLogAsync(context, "WARN", "Persistent launcher: ${e.message}")
+            }
+
+            // 3. Physical Status Bar disable (unrestricted Device Owner API)
+            try {
+                dpm.setStatusBarDisabled(admin, config.disableStatusBar && !adminExit)
+            } catch (e: Exception) {
+                SyncManager.sendLogAsync(context, "WARN", "setStatusBarDisabled: ${e.message}")
+            }
+
+            // 4. Multi-App Lock Task allowlist (Settings excluded when blockSettings=true without disabling it)
+            val allowlist = linkedSetOf(context.packageName)
+            config.apps
+                .filter { it.action == "allow" || it.action == "install" }
+                .forEach { allowlist.add(it.pkg) }
+            if (!config.blockSettings) {
+                allowlist.add("com.android.settings")
+            }
+
+            try {
+                dpm.setLockTaskPackages(admin, allowlist.toTypedArray())
+            } catch (e: Exception) {
+                SyncManager.sendLogAsync(context, "WARN", "setLockTaskPackages: ${e.message}")
+            }
+
+            // 5. Lock Task UI features (Android 9+ / API 28+)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                var features = DevicePolicyManager.LOCK_TASK_FEATURE_NONE
+                if (config.kioskHome) features = features or DevicePolicyManager.LOCK_TASK_FEATURE_HOME
+                if (config.kioskRecents) features = features or DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW
+                if (config.kioskNotifications) features = features or DevicePolicyManager.LOCK_TASK_FEATURE_NOTIFICATIONS
+                if (config.kioskSystemInfo) features = features or DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO
+                if (config.kioskGlobalActions) features = features or DevicePolicyManager.LOCK_TASK_FEATURE_GLOBAL_ACTIONS
+                try {
+                    dpm.setLockTaskFeatures(admin, features)
+                } catch (e: Exception) {
+                    SyncManager.sendLogAsync(context, "WARN", "setLockTaskFeatures: ${e.message}")
+                }
+            }
+
+            // 6. UserManager restrictions
+            val wanted = config.restrictions.toSet()
+            for (key in MANAGED_RESTRICTIONS) {
+                try {
+                    if (wanted.contains(key) && !adminExit) {
+                        dpm.addUserRestriction(admin, key)
+                    } else {
+                        dpm.clearUserRestriction(admin, key)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            // 7. Global/Secure system settings
+            try {
+                if (config.sunmiCustomLauncher) {
+                    dpm.setGlobalSetting(admin, "custom_launcher", context.packageName)
+                }
+                if (config.clearQuickSettingsTiles && !adminExit) {
+                    dpm.setSecureSetting(admin, "sysui_qs_tiles", "")
+                }
+                dpm.setGlobalSetting(
+                    admin,
+                    Settings.Global.STAY_ON_WHILE_PLUGGED_IN,
+                    if (config.keepScreenOn) "7" else "0"
+                )
+            } catch (_: Exception) {
+            }
+
+            // 7b. Silently enable OpenMDM AccessibilityService for unrestricted remote touch/key control
+            try {
+                val serviceId = "${context.packageName}/${RemoteControlAccessibilityService::class.java.name}"
+                val existing = Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ) ?: ""
+                val parts = existing.split(':').filter { it.isNotBlank() }.toMutableSet()
+                if (!parts.contains(serviceId)) {
+                    parts.add(serviceId)
+                    dpm.setSecureSetting(
+                        admin,
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                        parts.joinToString(":")
+                    )
+                }
+                dpm.setSecureSetting(admin, Settings.Secure.ACCESSIBILITY_ENABLED, "1")
+            } catch (_: Exception) {
+            }
+
+            // 7b. Silently enable OpenMDM AccessibilityService for unrestricted remote touch/key control
+            try {
+                val serviceId = "${context.packageName}/${RemoteControlAccessibilityService::class.java.name}"
+                val existing = Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ) ?: ""
+                val parts = existing.split(':').filter { it.isNotBlank() }.toMutableSet()
+                if (!parts.contains(serviceId)) {
+                    parts.add(serviceId)
+                    dpm.setSecureSetting(
+                        admin,
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                        parts.joinToString(":")
+                    )
+                }
+                dpm.setSecureSetting(admin, Settings.Secure.ACCESSIBILITY_ENABLED, "1")
+            } catch (_: Exception) {
+            }
+
+            // 8. Hide/unhide or silently install/uninstall packages
+            val pm = context.packageManager
+            for (app in config.apps) {
+                when (app.action) {
+                    "hide" -> {
+                        if (!PROTECTED_PACKAGES.contains(app.pkg)) {
+                            try {
+                                dpm.setApplicationHidden(admin, app.pkg, true)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    "allow", "install" -> {
+                        try {
+                            if (dpm.isApplicationHidden(admin, app.pkg)) {
+                                dpm.setApplicationHidden(admin, app.pkg, false)
+                            }
+                        } catch (_: Exception) {
+                        }
+
+                        grantRuntimePermissionQuietly(dpm, admin, app.pkg, Manifest.permission.CAMERA)
+                        grantRuntimePermissionQuietly(dpm, admin, app.pkg, Manifest.permission.READ_EXTERNAL_STORAGE)
+                        grantRuntimePermissionQuietly(dpm, admin, app.pkg, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+
+                        if (app.action == "install" && !app.downloadUrl.isNullOrBlank()) {
+                            val currentCode = getInstalledVersionCode(pm, app.pkg)
+                            if (currentCode == null || currentCode < app.versionCode) {
+                                installApkSilently(context, app)
+                            }
+                        }
+                    }
+                    "uninstall" -> {
+                        if (!PROTECTED_PACKAGES.contains(app.pkg) && getInstalledVersionCode(pm, app.pkg) != null) {
+                            uninstallAppSilently(context, app.pkg)
+                        }
+                    }
+                }
+            }
+            // 8b. Corporate Wi-Fi provisioning (WPA3-Enterprise / WPA2-Enterprise / PSK)
+            if (config.wifiConfig.enabled && config.wifiConfig.ssid.isNotBlank()) {
+                applyWifiConfig(context, dpm, admin, config.wifiConfig)
+            }
+        }
+
+        // 9. Synchronize managed files via SHA-256 verification
+        syncManagedFiles(context, config.files)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyWifiConfig(
+        context: Context,
+        dpm: DevicePolicyManager,
+        admin: ComponentName,
+        wifi: RemoteWifiConfig
+    ) {
+        val fingerprint = sha256String(
+            listOf(
+                wifi.ssid,
+                wifi.securityType,
+                wifi.eapMethod,
+                wifi.phase2Auth,
+                wifi.identity,
+                wifi.anonymousIdentity,
+                wifi.password,
+                wifi.domainSuffixMatch,
+                wifi.caCertPem,
+                wifi.hiddenSsid.toString()
+            ).joinToString("|")
+        )
+        val prefs = context.applicationContext.getSharedPreferences("openmdm_wifi", Context.MODE_PRIVATE)
+        if (prefs.getString("last_fingerprint", null) == fingerprint) {
+            return
+        }
+
+        try {
+            val wifiManager =
+                context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+
+            var parsedCert: X509Certificate? = null
+            if (wifi.caCertPem.isNotBlank()) {
+                try {
+                    val pemBytes = wifi.caCertPem.toByteArray(Charsets.UTF_8)
+                    dpm.installCaCert(admin, pemBytes)
+                    val cf = CertificateFactory.getInstance("X.509")
+                    parsedCert = cf.generateCertificate(ByteArrayInputStream(pemBytes)) as? X509Certificate
+                } catch (e: Exception) {
+                    SyncManager.sendLogAsync(context, "WARN", "Wi-Fi CA cert: ${e.message}")
+                }
+            }
+
+            val isEap = wifi.securityType == "WPA3_EAP" || wifi.securityType == "WPA2_EAP"
+            val enterpriseConfig = if (isEap) {
+                WifiEnterpriseConfig().apply {
+                    eapMethod = when (wifi.eapMethod.uppercase()) {
+                        "TTLS" -> WifiEnterpriseConfig.Eap.TTLS
+                        else -> WifiEnterpriseConfig.Eap.PEAP
+                    }
+                    phase2Method = when (wifi.phase2Auth.uppercase()) {
+                        "PAP" -> WifiEnterpriseConfig.Phase2.PAP
+                        "GTC" -> WifiEnterpriseConfig.Phase2.GTC
+                        "NONE" -> WifiEnterpriseConfig.Phase2.NONE
+                        else -> WifiEnterpriseConfig.Phase2.MSCHAPV2
+                    }
+                    identity = wifi.identity
+                    if (wifi.anonymousIdentity.isNotBlank()) {
+                        anonymousIdentity = wifi.anonymousIdentity
+                    }
+                    password = wifi.password
+                    if (wifi.domainSuffixMatch.isNotBlank()) {
+                        domainSuffixMatch = wifi.domainSuffixMatch
+                    }
+                    if (parsedCert != null) {
+                        caCertificate = parsedCert
+                    }
+                }
+            } else {
+                null
+            }
+
+            // 1. Android 10+ (API 29+) WifiNetworkSuggestion (supports native WPA3-Enterprise)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    val builder = WifiNetworkSuggestion.Builder()
+                        .setSsid(wifi.ssid)
+                        .setIsHiddenSsid(wifi.hiddenSsid)
+
+                    when (wifi.securityType) {
+                        "WPA3_EAP" -> {
+                            val eap = enterpriseConfig!!
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                builder.setWpa3EnterpriseStandardModeConfig(eap)
+                            } else {
+                                builder.setWpa3EnterpriseConfig(eap)
+                            }
+                        }
+                        "WPA2_EAP" -> {
+                            builder.setWpa2EnterpriseConfig(enterpriseConfig!!)
+                        }
+                        else -> {
+                            if (wifi.password.isNotBlank()) {
+                                builder.setWpa2Passphrase(wifi.password)
+                            }
+                        }
+                    }
+
+                    wifiManager.removeNetworkSuggestions(emptyList())
+                    wifiManager.addNetworkSuggestions(listOf(builder.build()))
+                } catch (e: Exception) {
+                    SyncManager.sendLogAsync(context, "WARN", "Wi-Fi suggestion (${wifi.ssid}): ${e.message}")
+                }
+            }
+
+            // 2. Device Owner direct saved WifiConfiguration (immediate auto-connect on Android 7–13)
+            try {
+                val conf = WifiConfiguration().apply {
+                    SSID = "\"${wifi.ssid}\""
+                    hiddenSSID = wifi.hiddenSsid
+                    status = WifiConfiguration.Status.ENABLED
+                }
+
+                when (wifi.securityType) {
+                    "WPA3_EAP" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            conf.setSecurityParams(WifiConfiguration.SECURITY_TYPE_EAP_WPA3_ENTERPRISE)
+                        } else {
+                            conf.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_EAP)
+                            conf.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.IEEE8021X)
+                        }
+                        conf.enterpriseConfig = enterpriseConfig
+                    }
+                    "WPA2_EAP" -> {
+                        conf.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_EAP)
+                        conf.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.IEEE8021X)
+                        conf.enterpriseConfig = enterpriseConfig
+                    }
+                    else -> {
+                        if (wifi.password.isNotBlank()) {
+                            conf.preSharedKey = "\"${wifi.password}\""
+                        } else {
+                            conf.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
+                        }
+                    }
+                }
+
+                val netId = wifiManager.addNetwork(conf)
+                if (netId != -1) {
+                    wifiManager.enableNetwork(netId, true)
+                    wifiManager.reconnect()
+                }
+            } catch (e: Exception) {
+                SyncManager.sendLogAsync(context, "WARN", "Wi-Fi config (${wifi.ssid}): ${e.message}")
+            }
+
+            prefs.edit().putString("last_fingerprint", fingerprint).apply()
+            SyncManager.sendLogAsync(
+                context,
+                "INFO",
+                "Wi-Fi профиль применён: ${wifi.ssid} (${wifi.securityType}${if (isEap) " / ${wifi.eapMethod}-${wifi.phase2Auth}, user=${wifi.identity}" else ""})"
+            )
+        } catch (e: Exception) {
+            SyncManager.sendLogAsync(context, "ERROR", "Ошибка настройки Wi-Fi ${wifi.ssid}: ${e.message}")
+        }
+    }
+
+    private fun sha256String(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    fun setStatusBarDisabled(context: Context, disabled: Boolean) {
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        if (dpm.isDeviceOwnerApp(context.packageName)) {
+            try {
+                dpm.setStatusBarDisabled(adminComponent(context), disabled)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun rebootDevice(context: Context): Boolean {
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        if (!dpm.isDeviceOwnerApp(context.packageName)) return false
+        return try {
+            dpm.reboot(adminComponent(context))
+            true
+        } catch (e: Exception) {
+            SyncManager.sendLogAsync(context, "ERROR", "Reboot failed: ${e.message}")
+            false
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Confined /sdcard remote file operations (LIST_DIR, PULL_FILE, DELETE_FILE)
+    // -----------------------------------------------------------------------
+    fun resolveConfinedSdFile(remotePath: String, allowRoot: Boolean): File? {
+        val clean = remotePath.trim()
+        if (!clean.startsWith("/") || clean.contains("..") || clean.contains("\\")) return null
+        val sdRoot = Environment.getExternalStorageDirectory().canonicalFile
+        val relative = clean.trimStart('/')
+        if (relative.isEmpty()) {
+            return if (allowRoot) sdRoot else null
+        }
+        val target = File(sdRoot, relative).canonicalFile
+        if (target == sdRoot) {
+            return if (allowRoot) sdRoot else null
+        }
+        if (!target.path.startsWith(sdRoot.path + File.separator)) return null
+        return target
+    }
+
+    fun listDeviceDirectory(remotePath: String): Pair<String, JSONArray>? {
+        val dir = resolveConfinedSdFile(remotePath, true) ?: return null
+        if (!dir.exists() || !dir.isDirectory) return null
+
+        val sdRoot = Environment.getExternalStorageDirectory().canonicalFile
+        val normalizedPath = if (dir == sdRoot) {
+            "/"
+        } else {
+            "/" + dir.path.removePrefix(sdRoot.path + File.separator).replace(File.separatorChar, '/')
+        }
+
+        val children = dir.listFiles()?.sortedWith(
+            compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() }
+        ) ?: emptyList()
+
+        val arr = JSONArray()
+        for (child in children.take(500)) {
+            val childRel = "/" + child.canonicalFile.path
+                .removePrefix(sdRoot.path + File.separator)
+                .replace(File.separatorChar, '/')
+            arr.put(
+                JSONObject().apply {
+                    put("name", child.name)
+                    put("path", childRel)
+                    put("isDirectory", child.isDirectory)
+                    put("size", if (child.isDirectory) 0L else child.length())
+                    put("modifiedAt", child.lastModified())
+                }
+            )
+        }
+        return Pair(normalizedPath, arr)
+    }
+
+    fun deleteDevicePath(remotePath: String): Pair<Boolean, String> {
+        val target = resolveConfinedSdFile(remotePath, false)
+            ?: return Pair(false, "Некорректный или запрещённый путь: $remotePath")
+        if (!target.exists()) {
+            return Pair(false, "Файл или папка не найдены: $remotePath")
+        }
+        val deleted = try {
+            if (target.isDirectory) target.deleteRecursively() else target.delete()
+        } catch (e: Exception) {
+            return Pair(false, "Ошибка удаления: ${e.message}")
+        }
+        return if (deleted) {
+            Pair(true, "Удалено: $remotePath")
+        } else {
+            Pair(false, "Не удалось удалить $remotePath (проверьте права доступа)")
+        }
+    }
+
+    private fun grantRuntimePermissionQuietly(
+        dpm: DevicePolicyManager,
+        admin: ComponentName,
+        pkg: String,
+        permission: String
+    ) {
+        try {
+            dpm.setPermissionGrantState(
+                admin,
+                pkg,
+                permission,
+                DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun getInstalledVersionCode(pm: PackageManager, pkg: String): Long? {
+        return try {
+            val info = pm.getPackageInfo(pkg, 0)
+            PackageInfoCompat.getLongVersionCode(info)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun installApkSilently(context: Context, app: RemoteApp) {
+        val url = app.downloadUrl ?: return
+        val cacheApk = File(context.cacheDir, "${app.pkg}_${app.versionCode}.apk")
+        try {
+            SyncManager.sendLogAsync(context, "INFO", "Скачивание APK ${app.pkg} v${app.versionName}...")
+            downloadToFile(url, cacheApk)
+
+            if (!app.sha256.isNullOrBlank()) {
+                val actual = sha256File(cacheApk)
+                if (!actual.equals(app.sha256, ignoreCase = true)) {
+                    cacheApk.delete()
+                    SyncManager.sendLogAsync(context, "ERROR", "Несовпадение SHA-256 для ${app.pkg}")
+                    return
+                }
+            }
+
+            val installer = context.packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            params.setAppPackageName(app.pkg)
+            val sessionId = installer.createSession(params)
+            val session = installer.openSession(sessionId)
+
+            session.use { s ->
+                s.openWrite("openmdm_apk", 0, cacheApk.length()).use { out ->
+                    FileInputStream(cacheApk).use { input ->
+                        input.copyTo(out)
+                    }
+                    s.fsync(out)
+                }
+                val intent = Intent(context, PackageInstallReceiver::class.java).apply {
+                    putExtra("pkg", app.pkg)
+                    putExtra("actionType", "install")
+                }
+                val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                } else {
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pendingIntent = PendingIntent.getBroadcast(context, sessionId, intent, piFlags)
+                s.commit(pendingIntent.intentSender)
+            }
+            SyncManager.sendLogAsync(context, "INFO", "Запущена тихая установка ${app.pkg} (${app.versionName})")
+        } catch (e: Exception) {
+            SyncManager.sendLogAsync(context, "ERROR", "Ошибка установки ${app.pkg}: ${e.message}")
+        } finally {
+            if (cacheApk.exists()) cacheApk.delete()
+        }
+    }
+
+    private fun uninstallAppSilently(context: Context, pkg: String) {
+        try {
+            val installer = context.packageManager.packageInstaller
+            val intent = Intent(context, PackageInstallReceiver::class.java).apply {
+                putExtra("pkg", pkg)
+                putExtra("actionType", "uninstall")
+            }
+            val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pendingIntent = PendingIntent.getBroadcast(context, pkg.hashCode(), intent, piFlags)
+            installer.uninstall(pkg, pendingIntent.intentSender)
+            SyncManager.sendLogAsync(context, "INFO", "Запущено удаление $pkg")
+        } catch (e: Exception) {
+            SyncManager.sendLogAsync(context, "ERROR", "Ошибка удаления $pkg: ${e.message}")
+        }
+    }
+
+    private fun syncManagedFiles(context: Context, files: List<RemoteFile>) {
+        if (files.isEmpty()) return
+
+        for (file in files) {
+            try {
+                val target = resolveConfinedSdFile(file.devicePath, false) ?: continue
+
+                if (target.exists()) {
+                    if (!file.overwrite) continue
+                    val currentHash = sha256File(target)
+                    if (currentHash.equals(file.sha256, ignoreCase = true)) {
+                        continue
+                    }
+                }
+
+                target.parentFile?.mkdirs()
+                val tmp = File(target.parentFile, ".${target.name}.tmp")
+                downloadToFile(file.downloadUrl, tmp)
+
+                val downloadedHash = sha256File(tmp)
+                if (file.sha256.isNotBlank() && !downloadedHash.equals(file.sha256, ignoreCase = true)) {
+                    tmp.delete()
+                    SyncManager.sendLogAsync(context, "ERROR", "SHA-256 ошибка для файла ${file.devicePath}")
+                    continue
+                }
+
+                if (target.exists()) target.delete()
+                tmp.renameTo(target)
+                SyncManager.sendLogAsync(context, "INFO", "Файл обновлён: /sdcard${file.devicePath}")
+            } catch (e: Exception) {
+                SyncManager.sendLogAsync(context, "ERROR", "Ошибка доставки ${file.devicePath}: ${e.message}")
+            }
+        }
+    }
+
+    private fun downloadToFile(url: String, dest: File) {
+        val request = Request.Builder().url(url).get().build()
+        downloadClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IllegalStateException("HTTP ${response.code}")
+            }
+            val body = response.body ?: throw IllegalStateException("Empty body")
+            body.byteStream().use { input ->
+                FileOutputStream(dest).use { output ->
+                    input.copyTo(output)
+                }
+            }
+        }
+    }
+
+    private fun sha256File(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(8192)
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+}

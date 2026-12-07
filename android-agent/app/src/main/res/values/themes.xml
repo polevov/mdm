@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.OpenMDM" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="colorPrimary">#0F172A</item>
+        <item name="colorPrimaryDark">#020617</item>
+        <item name="colorAccent">#2563EB</item>
+        <item name="android:windowBackground">#F8FAFC</item>
+    </style>
+</resources>

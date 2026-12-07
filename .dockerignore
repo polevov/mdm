@@ -1,0 +1,8 @@
+node_modules
+dist
+data
+android-agent/.gradle
+android-agent/app/build
+android-agent/build
+.git
+.env

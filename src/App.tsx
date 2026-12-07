@@ -193,7 +193,7 @@ export function App() {
           <div>
             <h1 className="text-lg font-bold tracking-tight text-slate-900">{currentNav.label}</h1>
             <p className="text-xs text-slate-500">
-              Управление терминалами Sunmi L2s и Urovo i6300 / i6310 в режиме Device Owner
+              Централизованное управление корпоративными Android-устройствами
             </p>
           </div>
           {overview && (

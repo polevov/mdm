@@ -97,6 +97,8 @@ export function ConfigsView({
           kioskSystemInfo: true,
           kioskGlobalActions: true,
           clearQuickSettingsTiles: true,
+          syncTimeWithServer: true,
+          timeZone: 'SERVER',
           adminPin: '2580',
           syncIntervalSec: 120,
           restrictions: ['no_safe_boot', 'no_factory_reset', 'no_add_user', 'no_modify_accounts'],
@@ -153,6 +155,8 @@ export function ConfigsView({
           clearQuickSettingsTiles: draft.clearQuickSettingsTiles,
           disableSunmiRemoteControl: draft.disableSunmiRemoteControl,
           keepScreenOn: draft.keepScreenOn,
+          syncTimeWithServer: draft.syncTimeWithServer,
+          timeZone: draft.timeZone,
           syncIntervalSec: draft.syncIntervalSec,
           adminPin: draft.adminPin,
           restrictions: draft.restrictions,
@@ -458,6 +462,11 @@ export function ConfigsView({
                     label: 'Не гасить экран при работе от зарядки',
                     hint: 'Полезно для стационарных стоек и погрузчиков',
                   },
+                  {
+                    key: 'syncTimeWithServer' as const,
+                    label: 'Синхронизировать время с MDM-сервером',
+                    hint: 'Автоматически выставляет системные часы устройства по серверу (Android 9+)',
+                  },
                 ].map((opt) => (
                   <label
                     key={opt.key}
@@ -510,30 +519,54 @@ export function ConfigsView({
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tabular-nums focus:border-blue-600 focus:outline-none"
                   />
                 </div>
-                <div className="flex flex-col justify-start space-y-2 pt-5">
-                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={draft.sunmiCustomLauncher}
-                      onChange={(e) =>
-                        setDraft({ ...draft, sunmiCustomLauncher: e.target.checked })
-                      }
-                      className="h-4 w-4 rounded border-slate-300 text-blue-600"
-                    />
-                    <span>Патч SunmiOS (custom_launcher)</span>
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Часовой пояс устройства
                   </label>
-                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={draft.clearQuickSettingsTiles}
-                      onChange={(e) =>
-                        setDraft({ ...draft, clearQuickSettingsTiles: e.target.checked })
-                      }
-                      className="h-4 w-4 rounded border-slate-300 text-blue-600"
-                    />
-                    <span>Очистить плитки шторки (sysui_qs_tiles)</span>
-                  </label>
+                  <select
+                    value={draft.timeZone || ''}
+                    onChange={(e) => setDraft({ ...draft, timeZone: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                  >
+                    <option value="">Не менять (оставить как на ТСД)</option>
+                    <option value="SERVER">Как на MDM-сервере</option>
+                    <option value="Europe/Kaliningrad">Europe/Kaliningrad (UTC+2)</option>
+                    <option value="Europe/Moscow">Europe/Moscow (UTC+3)</option>
+                    <option value="Europe/Samara">Europe/Samara (UTC+4)</option>
+                    <option value="Asia/Yekaterinburg">Asia/Yekaterinburg (UTC+5)</option>
+                    <option value="Asia/Omsk">Asia/Omsk (UTC+6)</option>
+                    <option value="Asia/Novosibirsk">Asia/Novosibirsk (UTC+7)</option>
+                    <option value="Asia/Krasnoyarsk">Asia/Krasnoyarsk (UTC+7)</option>
+                    <option value="Asia/Irkutsk">Asia/Irkutsk (UTC+8)</option>
+                    <option value="Asia/Yakutsk">Asia/Yakutsk (UTC+9)</option>
+                    <option value="Asia/Vladivostok">Asia/Vladivostok (UTC+10)</option>
+                    <option value="UTC">UTC</option>
+                  </select>
                 </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-6 pt-1">
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draft.sunmiCustomLauncher}
+                    onChange={(e) =>
+                      setDraft({ ...draft, sunmiCustomLauncher: e.target.checked })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>Патч SunmiOS (custom_launcher)</span>
+                </label>
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draft.clearQuickSettingsTiles}
+                    onChange={(e) =>
+                      setDraft({ ...draft, clearQuickSettingsTiles: e.target.checked })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>Очистить плитки шторки (sysui_qs_tiles)</span>
+                </label>
               </div>
             </div>
           </div>
@@ -797,6 +830,16 @@ export function ConfigsView({
                           {app.pkg} · v{app.versionName}
                           {app.fileName ? ' · APK на сервере' : ' · системное / предустановлено'}
                         </span>
+                        {assigned && app.fileName && assigned.action === 'allow' && (
+                          <span className="block text-[11px] text-amber-700 mt-0.5">
+                            APK загружен — выберите «Тихая установка / обновление», чтобы установить его на устройство
+                          </span>
+                        )}
+                        {assigned && !app.fileName && assigned.action === 'install' && (
+                          <span className="block text-[11px] text-amber-700 mt-0.5">
+                            Для установки загрузите APK-файл в разделе «Приложения»
+                          </span>
+                        )}
                       </span>
                     </label>
 

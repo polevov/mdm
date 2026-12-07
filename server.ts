@@ -7,9 +7,12 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import {
   attachRemoteControlWs,
+  isDeviceControlConnected,
   pushCommandToDevice,
   pushSyncToDevice,
   pushSyncToDevices,
+  requestDeviceFsRpc,
+  sendControlMessage,
 } from './src/server/remoteControl.ts';
 import {
   claimInitialAdminPassword,
@@ -58,6 +61,15 @@ function resolvePublicBaseUrl(req: express.Request): string {
   const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
   const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || `localhost:${PORT}`;
   return `${proto}://${host}`;
+}
+
+function resolveAgentBaseUrl(req: express.Request): string {
+  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+  const reqHost = ((req.headers['x-forwarded-host'] as string) || req.get('host') || '').trim();
+  if (reqHost && !/^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(reqHost)) {
+    return `${proto}://${reqHost}`.replace(/\/+$/, '');
+  }
+  return resolvePublicBaseUrl(req);
 }
 
 function sanitizeFileName(raw: string): string {
@@ -331,6 +343,7 @@ app.post('/api/devices/:id/command', requireAdmin, (req, res) => {
   };
   const allowed = [
     'SYNC',
+    'SYNC_TIME',
     'REBOOT',
     'EXIT_KIOSK',
     'ENTER_KIOSK',
@@ -375,6 +388,185 @@ app.post('/api/devices/:id/command', requireAdmin, (req, res) => {
   res.status(201).json({ ok: true, instantPush });
 });
 
+function sanitizeDirEntries(rawEntries: unknown[]): Array<{
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  size: number;
+  modifiedAt: number;
+}> {
+  return rawEntries.slice(0, 500).map((raw) => {
+    const item = raw as Record<string, unknown>;
+    return {
+      name: String(item.name || '').slice(0, 255),
+      path: String(item.path || '').slice(0, 512),
+      isDirectory: Boolean(item.isDirectory),
+      size: Math.max(0, Number(item.size || 0)),
+      modifiedAt: Number(item.modifiedAt || 0),
+    };
+  });
+}
+
+function saveDirListing(deviceId: string, safePath: string, entries: ReturnType<typeof sanitizeDirEntries>): void {
+  db.prepare(`
+    INSERT INTO device_dir_listings (device_id, path, entries_json, updated_at)
+    VALUES (?, ?, ?, datetime('now'))
+    ON CONFLICT(device_id, path) DO UPDATE SET
+      entries_json = excluded.entries_json,
+      updated_at = datetime('now')
+  `).run(deviceId, safePath, JSON.stringify(entries));
+}
+
+app.post('/api/devices/:id/fs/list', requireAdmin, async (req, res) => {
+  const deviceId = req.params.id;
+  if (!db.prepare('SELECT id FROM devices WHERE id = ?').get(deviceId)) {
+    res.status(404).json({ error: 'Устройство не найдено' });
+    return;
+  }
+  const safePath = validateRemoteDevicePath((req.body as { path?: unknown })?.path ?? '/', true);
+  if (!safePath) {
+    res.status(400).json({ error: 'Некорректный путь папки на терминале' });
+    return;
+  }
+
+  // Fast path: live RPC over persistent control WebSocket (~100ms, no full sync)
+  const rpc = await requestDeviceFsRpc(deviceId, 'LIST_DIR', safePath, 10_000);
+  if (rpc) {
+    const storageGranted = rpc.storageGranted !== false;
+    if (rpc.ok && Array.isArray(rpc.entries)) {
+      const normalizedPath = validateRemoteDevicePath(rpc.path ?? safePath, true) || safePath;
+      const sanitized = sanitizeDirEntries(rpc.entries);
+      saveDirListing(deviceId, normalizedPath, sanitized);
+      const listing =
+        listDeviceDirListings(deviceId).find((l) => l.path === normalizedPath) || {
+          path: normalizedPath,
+          entries: sanitized,
+          updatedAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
+        };
+      res.json({
+        mode: 'live',
+        ok: true,
+        storageGranted,
+        listing,
+        dirListings: listDeviceDirListings(deviceId),
+      });
+      return;
+    }
+    res.json({
+      mode: 'live',
+      ok: false,
+      storageGranted,
+      error: String(rpc.error || 'Папка не найдена или нет доступа'),
+      dirListings: listDeviceDirListings(deviceId),
+    });
+    return;
+  }
+
+  // Fallback for older agents or offline terminals: queue command + nudge via WS
+  db.prepare('INSERT INTO device_commands (device_id, command, payload_json) VALUES (?, ?, ?)').run(
+    deviceId,
+    'LIST_DIR',
+    JSON.stringify({ path: safePath })
+  );
+  pushCommandToDevice(deviceId, 'LIST_DIR');
+  res.json({
+    mode: 'queued',
+    ok: true,
+    storageGranted: true,
+    dirListings: listDeviceDirListings(deviceId),
+  });
+});
+
+app.post('/api/devices/:id/fs/pull', requireAdmin, async (req, res) => {
+  const deviceId = req.params.id;
+  if (!db.prepare('SELECT id FROM devices WHERE id = ?').get(deviceId)) {
+    res.status(404).json({ error: 'Устройство не найдено' });
+    return;
+  }
+  const safePath = validateRemoteDevicePath((req.body as { path?: unknown })?.path, false);
+  if (!safePath) {
+    res.status(400).json({ error: 'Укажите корректный путь к файлу относительно /sdcard' });
+    return;
+  }
+
+  const rpc = await requestDeviceFsRpc(deviceId, 'PULL_FILE', safePath, 45_000);
+  if (rpc) {
+    res.json({
+      mode: 'live',
+      ok: Boolean(rpc.ok),
+      message: String(rpc.message || rpc.error || (rpc.ok ? 'Файл загружен' : 'Ошибка загрузки файла')),
+      artifacts: listDeviceArtifacts(deviceId),
+    });
+    return;
+  }
+
+  db.prepare('INSERT INTO device_commands (device_id, command, payload_json) VALUES (?, ?, ?)').run(
+    deviceId,
+    'PULL_FILE',
+    JSON.stringify({ path: safePath })
+  );
+  pushCommandToDevice(deviceId, 'PULL_FILE');
+  res.json({
+    mode: 'queued',
+    ok: true,
+    message: `Запрошено скачивание ${safePath} (ожидает связи с устройством)`,
+    artifacts: listDeviceArtifacts(deviceId),
+  });
+});
+
+app.post('/api/devices/:id/fs/delete', requireAdmin, async (req, res) => {
+  const deviceId = req.params.id;
+  if (!db.prepare('SELECT id FROM devices WHERE id = ?').get(deviceId)) {
+    res.status(404).json({ error: 'Устройство не найдено' });
+    return;
+  }
+  const safePath = validateRemoteDevicePath((req.body as { path?: unknown })?.path, false);
+  if (!safePath) {
+    res.status(400).json({ error: 'Укажите корректный путь для удаления относительно /sdcard' });
+    return;
+  }
+
+  const rpc = await requestDeviceFsRpc(deviceId, 'DELETE_FILE', safePath, 10_000);
+  if (rpc) {
+    if (rpc.ok && typeof rpc.parentPath === 'string' && Array.isArray(rpc.parentEntries)) {
+      const safeParent = validateRemoteDevicePath(rpc.parentPath, true);
+      if (safeParent) {
+        saveDirListing(deviceId, safeParent, sanitizeDirEntries(rpc.parentEntries));
+      }
+    }
+    res.json({
+      mode: 'live',
+      ok: Boolean(rpc.ok),
+      message: String(rpc.message || rpc.error || (rpc.ok ? 'Удалено' : 'Ошибка удаления')),
+      dirListings: listDeviceDirListings(deviceId),
+    });
+    return;
+  }
+
+  db.prepare('INSERT INTO device_commands (device_id, command, payload_json) VALUES (?, ?, ?)').run(
+    deviceId,
+    'DELETE_FILE',
+    JSON.stringify({ path: safePath })
+  );
+  pushCommandToDevice(deviceId, 'DELETE_FILE');
+  res.json({
+    mode: 'queued',
+    ok: true,
+    message: `Команда удаления ${safePath} поставлена в очередь`,
+    dirListings: listDeviceDirListings(deviceId),
+  });
+});
+
+app.post('/api/devices/:id/fs/open-storage-settings', requireAdmin, (req, res) => {
+  const deviceId = req.params.id;
+  if (!db.prepare('SELECT id FROM devices WHERE id = ?').get(deviceId)) {
+    res.status(404).json({ error: 'Устройство не найдено' });
+    return;
+  }
+  const sent = sendControlMessage(deviceId, { type: 'openStorageSettings' });
+  res.json({ ok: sent });
+});
+
 app.get('/api/devices/:id/details', requireAdmin, (req, res) => {
   const device = listDevices().find((d) => d.id === req.params.id);
   if (!device) {
@@ -383,6 +575,7 @@ app.get('/api/devices/:id/details', requireAdmin, (req, res) => {
   }
   res.json({
     device,
+    controlConnected: isDeviceControlConnected(req.params.id),
     commands: listDeviceCommands(req.params.id),
     dirListings: listDeviceDirListings(req.params.id),
     artifacts: listDeviceArtifacts(req.params.id),
@@ -473,6 +666,10 @@ app.post('/api/configurations', requireAdmin, (req, res) => {
     res.status(400).json({ error: 'Укажите название конфигурации' });
     return;
   }
+  const safeTimeZone =
+    typeof body.timeZone === 'string' && /^[A-Za-z0-9_/+.-]{0,64}$/.test(body.timeZone.trim())
+      ? body.timeZone.trim()
+      : '';
   try {
     const result = db
       .prepare(`
@@ -480,8 +677,9 @@ app.post('/api/configurations', requireAdmin, (req, res) => {
           name, description, lock_task_mode, disable_status_bar, block_settings,
           kiosk_home, kiosk_recents, kiosk_notifications, kiosk_system_info, kiosk_global_actions,
           sunmi_custom_launcher, clear_quick_settings_tiles, disable_sunmi_remote_control,
-          keep_screen_on, sync_interval_sec, admin_pin, restrictions_json, wifi_config_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          keep_screen_on, sync_time_with_server, time_zone, sync_interval_sec, admin_pin,
+          restrictions_json, wifi_config_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         name,
@@ -498,6 +696,8 @@ app.post('/api/configurations', requireAdmin, (req, res) => {
         body.clearQuickSettingsTiles ? 1 : 0,
         body.disableSunmiRemoteControl ? 1 : 0,
         body.keepScreenOn ? 1 : 0,
+        body.syncTimeWithServer === false ? 0 : 1,
+        safeTimeZone,
         Math.max(15, Math.min(3600, Number(body.syncIntervalSec || 120))),
         String(body.adminPin || '2580').slice(0, 32),
         JSON.stringify(Array.isArray(body.restrictions) ? body.restrictions.map(String) : []),
@@ -519,6 +719,11 @@ app.put('/api/configurations/:id', requireAdmin, (req, res) => {
     return;
   }
 
+  const safeTimeZone =
+    typeof body.timeZone === 'string' && /^[A-Za-z0-9_/+.-]{0,64}$/.test(body.timeZone.trim())
+      ? body.timeZone.trim()
+      : '';
+
   const updateTx = db.transaction(() => {
     const info = db
       .prepare(`
@@ -537,6 +742,8 @@ app.put('/api/configurations/:id', requireAdmin, (req, res) => {
           clear_quick_settings_tiles = ?,
           disable_sunmi_remote_control = ?,
           keep_screen_on = ?,
+          sync_time_with_server = ?,
+          time_zone = ?,
           sync_interval_sec = ?,
           admin_pin = ?,
           restrictions_json = ?,
@@ -559,6 +766,8 @@ app.put('/api/configurations/:id', requireAdmin, (req, res) => {
         body.clearQuickSettingsTiles ? 1 : 0,
         body.disableSunmiRemoteControl ? 1 : 0,
         body.keepScreenOn ? 1 : 0,
+        body.syncTimeWithServer === false ? 0 : 1,
+        safeTimeZone,
         Math.max(15, Math.min(3600, Number(body.syncIntervalSec || 120))),
         String(body.adminPin || '2580').slice(0, 32),
         JSON.stringify(Array.isArray(body.restrictions) ? body.restrictions.map(String) : []),
@@ -657,8 +866,9 @@ app.post('/api/configurations/:id/clone', requireAdmin, (req, res) => {
           name, description, lock_task_mode, disable_status_bar, block_settings,
           kiosk_home, kiosk_recents, kiosk_notifications, kiosk_system_info, kiosk_global_actions,
           sunmi_custom_launcher, clear_quick_settings_tiles, disable_sunmi_remote_control,
-          keep_screen_on, sync_interval_sec, admin_pin, restrictions_json, wifi_config_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          keep_screen_on, sync_time_with_server, time_zone, sync_interval_sec, admin_pin,
+          restrictions_json, wifi_config_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         candidateName,
@@ -675,6 +885,8 @@ app.post('/api/configurations/:id/clone', requireAdmin, (req, res) => {
         src.clear_quick_settings_tiles,
         src.disable_sunmi_remote_control,
         src.keep_screen_on,
+        src.sync_time_with_server ?? 1,
+        src.time_zone ?? '',
         src.sync_interval_sec,
         src.admin_pin,
         src.restrictions_json,
@@ -1045,7 +1257,7 @@ app.post('/api/agent/sync', (req, res) => {
     configuration_id: number | null;
   };
   const config = deviceRow.configuration_id
-    ? getConfigurationById(deviceRow.configuration_id, resolvePublicBaseUrl(req))
+    ? getConfigurationById(deviceRow.configuration_id, resolveAgentBaseUrl(req))
     : null;
 
   const pendingRows = db
@@ -1068,9 +1280,23 @@ app.post('/api/agent/sync', (req, res) => {
   res.json({
     status: 'OK',
     serverTime: new Date().toISOString(),
+    serverTimeMs: Date.now(),
+    serverTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
     deviceId,
     configuration: config,
     commands: pendingCommands,
+  });
+});
+
+app.get('/api/agent/time', (req, res) => {
+  if (!verifyEnrollmentToken(req)) {
+    res.status(401).json({ error: 'Неверный X-Enrollment-Token' });
+    return;
+  }
+  res.json({
+    serverTime: new Date().toISOString(),
+    serverTimeMs: Date.now(),
+    serverTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
   });
 });
 

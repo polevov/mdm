@@ -34,7 +34,6 @@ function extractPemBody(pem: string): string {
 export function EnrollView({ token, overview, onRefresh, onNotify }: EnrollViewProps) {
   const [publicUrl, setPublicUrl] = useState(overview.publicUrl);
   const [savingUrl, setSavingUrl] = useState(false);
-  const [deviceType, setDeviceType] = useState<'urovo' | 'sunmi'>('urovo');
   const [deviceId, setDeviceId] = useState('TSD-01');
 
   const [wifiMode, setWifiMode] = useState<'EAP' | 'WPA' | 'NONE'>('EAP');
@@ -160,37 +159,24 @@ export function EnrollView({ token, overview, onRefresh, onNotify }: EnrollViewP
     '# 1. Установка подписанного APK рабочего стола OpenMDM',
     'adb install -r -g ./data/files/openmdm-launcher.apk',
     '',
-    '# 2. Назначение Device Owner (на чистом ТСД без Google-аккаунтов)',
+    '# 2. Назначение Device Owner (на чистом устройстве без Google-аккаунтов)',
     'adb shell dpm set-device-owner com.openmdm.launcher/.AdminReceiver',
     '',
-    '# 3. Права для мгновенного удалённого экрана и управления (без диалогов на ТСД)',
+    '# 3. Права для мгновенного удалённого экрана, управления и полного доступа к файлам (Android 11+)',
     'adb shell appops set com.openmdm.launcher PROJECT_MEDIA allow',
+    'adb shell appops set com.openmdm.launcher MANAGE_EXTERNAL_STORAGE allow',
     'adb shell appops set com.openmdm.launcher ACCESS_RESTRICTED_SETTINGS allow',
     'adb shell pm grant com.openmdm.launcher android.permission.WRITE_SECURE_SETTINGS',
     'adb shell settings put secure enabled_accessibility_services com.openmdm.launcher/com.openmdm.launcher.RemoteControlAccessibilityService',
     'adb shell settings put secure accessibility_enabled 1',
     '',
-    ...(deviceType === 'sunmi'
-      ? [
-          '# 4. Обязательные команды для Sunmi L2s (SunmiOS), чтобы лаунчер не сбрасывался после перезагрузки',
-          '#    ВНИМАНИЕ: com.android.settings и com.sunmi.usercenter НЕ отключаем (иначе bootloop)!',
-          'adb shell pm disable-user --user 0 com.sunmi.remotecontrol.pro',
-          'adb shell settings put global custom_launcher com.openmdm.launcher',
-          'adb shell settings put secure sysui_qs_tiles ""',
-          '',
-        ]
-      : [
-          '# 4. Очистка плиток верхней шторки на Urovo i6300 / i6310 (опционально)',
-          'adb shell settings put secure sysui_qs_tiles ""',
-          '',
-        ]),
-    '# 5. Передача адреса сервера, токена и ID устройства без ручного ввода на экране',
+    '# 4. Передача адреса сервера, токена и ID устройства без ручного ввода на экране',
     `adb shell am broadcast -n com.openmdm.launcher/.ConfigReceiver \\`,
     `  --es serverUrl "${effectiveUrl}" \\`,
     `  --es enrollmentToken "${overview.enrollmentToken}" \\`,
     `  --es deviceId "${cleanDeviceId}"`,
     '',
-    '# 6. Запуск рабочего стола OpenMDM',
+    '# 5. Запуск рабочего стола OpenMDM',
     'adb shell am start -n com.openmdm.launcher/.MainActivity',
   ].join('\n');
 
@@ -295,54 +281,25 @@ export function EnrollView({ token, overview, onRefresh, onNotify }: EnrollViewP
         <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
           <div>
             <h3 className="text-sm font-semibold text-slate-900">
-              Способ 1. Установка через USB / ADB (Sunmi L2s и Urovo)
+              Способ 1. Установка через USB / ADB
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Подключите ТСД по кабелю и выполните команды ниже. После первого подключения агент
-              автоматически применит профиль (включая корпоративный Wi-Fi WPA3-Enterprise).
+              Подключите устройство по кабелю и выполните команды ниже. После первого подключения
+              агент автоматически применит профиль (включая корпоративный Wi-Fi WPA3-Enterprise и
+              синхронизацию времени).
             </p>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-slate-600">Модель ТСД</label>
-              <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-1">
-                <button
-                  type="button"
-                  onClick={() => setDeviceType('urovo')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                    deviceType === 'urovo'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Urovo i6300 / i6310
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDeviceType('sunmi')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                    deviceType === 'sunmi'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Sunmi L2s
-                </button>
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-slate-600">
-                ID устройства (например TSD-01)
-              </label>
-              <input
-                type="text"
-                value={deviceId}
-                onChange={(e) => setDeviceId(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono focus:border-blue-600 focus:outline-none"
-              />
-            </div>
+          <div className="max-w-xs space-y-1">
+            <label className="block text-xs font-medium text-slate-600">
+              ID устройства (например TSD-01)
+            </label>
+            <input
+              type="text"
+              value={deviceId}
+              onChange={(e) => setDeviceId(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono focus:border-blue-600 focus:outline-none"
+            />
           </div>
 
           <div className="relative rounded-lg border border-slate-800 bg-slate-950 p-4">

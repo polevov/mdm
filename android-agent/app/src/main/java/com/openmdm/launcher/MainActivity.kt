@@ -1,6 +1,7 @@
 package com.openmdm.launcher
 
 import android.app.ActivityManager
+import android.app.admin.DevicePolicyManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -487,20 +488,32 @@ class MainActivity : AppCompatActivity() {
 
     private fun enforceLockTaskIfNeeded() {
         val cfg = store.getRemoteConfig() ?: return
-        if (!PolicyEngine.isDeviceOwner(this)) return
-
+        val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val inLockTask = am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
+        val lockState = am.lockTaskModeState
+
+        // Immediately exit accidental user Screen Pinning (LOCK_TASK_MODE_PINNED)
+        if (lockState == ActivityManager.LOCK_TASK_MODE_PINNED) {
+            try {
+                stopLockTask()
+            } catch (_: Exception) {
+            }
+        }
+
+        if (!dpm.isDeviceOwnerApp(packageName)) return
 
         if (cfg.lockTaskMode && !store.adminExitActive) {
-            if (!inLockTask) {
+            val permitted = PolicyEngine.ensureLockTaskAllowlist(this, cfg, false) &&
+                dpm.isLockTaskPermitted(packageName)
+            // Strictly require isLockTaskPermitted=true; otherwise Android shows the Screen Pinning dialog!
+            if (permitted && am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_LOCKED) {
                 try {
                     startLockTask()
                 } catch (_: Exception) {
                 }
             }
         } else {
-            if (inLockTask) {
+            if (am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE) {
                 try {
                     stopLockTask()
                 } catch (_: Exception) {

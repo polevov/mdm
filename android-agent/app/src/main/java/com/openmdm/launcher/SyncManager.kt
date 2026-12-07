@@ -78,8 +78,10 @@ object SyncManager {
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
 
+        val reqStart = System.currentTimeMillis()
         return try {
             client.newCall(req).execute().use { res ->
+                val reqEnd = System.currentTimeMillis()
                 val bodyStr = res.body?.string() ?: ""
                 if (!res.isSuccessful) {
                     val err = "HTTP ${res.code}"
@@ -88,11 +90,29 @@ object SyncManager {
                 }
 
                 val json = JSONObject(bodyStr)
+                val serverTimeMs = json.optLong("serverTimeMs", 0L)
+                val serverTimeZone = json.optString("serverTimeZone", "UTC")
+                val rttHalf = ((reqEnd - reqStart).coerceIn(0L, 10_000L)) / 2L
+
                 val cfgObj = json.optJSONObject("configuration")
+                var remoteConfig: RemoteConfig? = null
                 if (cfgObj != null) {
                     store.saveRemoteConfigJson(cfgObj.toString())
-                    val remoteConfig = RemoteConfig.fromJson(cfgObj)
-                    PolicyEngine.applyConfiguration(context, remoteConfig, store)
+                    val parsedCfg = RemoteConfig.fromJson(cfgObj)
+                    remoteConfig = parsedCfg
+                    PolicyEngine.applyConfiguration(context, parsedCfg, store)
+                    if (parsedCfg.syncTimeWithServer && serverTimeMs > 0L) {
+                        val timeRes = PolicyEngine.syncTimeWithServer(
+                            context,
+                            serverTimeMs + rttHalf,
+                            parsedCfg.timeZone,
+                            serverTimeZone,
+                            force = false
+                        )
+                        if (timeRes.first && timeRes.second.contains("сдвиг")) {
+                            sendLogAsync(context, "INFO", timeRes.second)
+                        }
+                    }
                 }
 
                 val commandsArr = json.optJSONArray("commands")
@@ -104,7 +124,7 @@ object SyncManager {
                             command = cObj.optString("command"),
                             payload = cObj.optJSONObject("payload") ?: JSONObject()
                         )
-                        executeCommand(context, store, cmd)
+                        executeCommand(context, store, cmd, remoteConfig)
                     }
                 }
 
@@ -121,7 +141,67 @@ object SyncManager {
         }
     }
 
-    private fun executeCommand(context: Context, store: ConfigStore, cmd: PendingCommand) {
+    fun syncTimeFromServer(
+        context: Context,
+        fallbackServerTimeMs: Long = 0L,
+        fallbackServerTimeZone: String = "UTC",
+        force: Boolean = true
+    ): Pair<Boolean, String> {
+        val store = ConfigStore(context.applicationContext)
+        val cfg = store.getRemoteConfig()
+        val configuredTz = cfg?.timeZone ?: ""
+
+        var targetMs = fallbackServerTimeMs
+        var targetServerTz = fallbackServerTimeZone
+
+        if (store.isConfigured()) {
+            try {
+                val req = Request.Builder()
+                    .url("${store.serverUrl}/api/agent/time")
+                    .header("X-Enrollment-Token", store.enrollmentToken)
+                    .get()
+                    .build()
+                val t0 = System.currentTimeMillis()
+                client.newCall(req).execute().use { res ->
+                    val t1 = System.currentTimeMillis()
+                    if (res.isSuccessful) {
+                        val obj = JSONObject(res.body?.string() ?: "{}")
+                        val srvMs = obj.optLong("serverTimeMs", 0L)
+                        if (srvMs > 0L) {
+                            val halfRtt = ((t1 - t0).coerceIn(0L, 10_000L)) / 2L
+                            targetMs = srvMs + halfRtt
+                        }
+                        val srvTz = obj.optString("serverTimeZone", "")
+                        if (srvTz.isNotBlank()) targetServerTz = srvTz
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val result = PolicyEngine.syncTimeWithServer(
+            context.applicationContext,
+            targetMs,
+            configuredTz,
+            targetServerTz,
+            force = force
+        )
+        sendLogAsync(context, if (result.first) "INFO" else "WARN", result.second)
+        return result
+    }
+
+    fun uploadDeviceFileNow(context: Context, remotePath: String, file: File): Boolean {
+        val store = ConfigStore(context.applicationContext)
+        if (!store.isConfigured()) return false
+        return uploadDeviceFile(store, remotePath, file)
+    }
+
+    private fun executeCommand(
+        context: Context,
+        store: ConfigStore,
+        cmd: PendingCommand,
+        remoteConfig: RemoteConfig? = null
+    ) {
         var ok = true
         var resultMessage = ""
 
@@ -134,7 +214,7 @@ object SyncManager {
             }
             "ENTER_KIOSK" -> {
                 store.adminExitActive = false
-                store.getRemoteConfig()?.let { PolicyEngine.applyConfiguration(context, it, store) }
+                (remoteConfig ?: store.getRemoteConfig())?.let { PolicyEngine.applyConfiguration(context, it, store) }
                 resultMessage = "Киоск-режим включён"
                 sendLogAsync(context, "INFO", resultMessage)
             }
@@ -147,6 +227,11 @@ object SyncManager {
             "SYNC" -> {
                 resultMessage = "Синхронизация выполнена"
                 sendLogAsync(context, "INFO", resultMessage)
+            }
+            "SYNC_TIME" -> {
+                val res = syncTimeFromServer(context, force = true)
+                ok = res.first
+                resultMessage = res.second
             }
             "LIST_DIR" -> {
                 val targetPath = cmd.payload.optString("path", "/")

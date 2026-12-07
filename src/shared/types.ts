@@ -83,6 +83,8 @@ export interface ConfigurationProfile {
   clearQuickSettingsTiles: boolean;
   disableSunmiRemoteControl: boolean;
   keepScreenOn: boolean;
+  syncTimeWithServer: boolean;
+  timeZone: string;
   syncIntervalSec: number;
   adminPin: string;
   restrictions: string[];
@@ -116,6 +118,7 @@ export interface DeviceRecord {
 
 export type DeviceCommandType =
   | 'SYNC'
+  | 'SYNC_TIME'
   | 'REBOOT'
   | 'EXIT_KIOSK'
   | 'ENTER_KIOSK'

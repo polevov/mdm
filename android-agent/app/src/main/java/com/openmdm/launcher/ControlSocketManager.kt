@@ -9,13 +9,14 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Always-on lightweight WebSocket control channel to /ws/agent/control.
- * Allows OpenMDM server to push profile updates, remote commands, and
- * remote screen sessions to the terminal in <1 second without manual refresh.
+ * Allows OpenMDM server to push profile updates, remote commands, instant file
+ * operations (fs_rpc), time sync, and remote screen sessions in <1 second.
  */
 object ControlSocketManager {
 
@@ -26,6 +27,7 @@ object ControlSocketManager {
         .build()
 
     private val handler = Handler(Looper.getMainLooper())
+    private val fsExecutor = Executors.newSingleThreadExecutor()
     private val connectingOrOpen = AtomicBoolean(false)
 
     @Volatile
@@ -79,7 +81,7 @@ object ControlSocketManager {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handlePush(ctx, text)
+                handlePush(ctx, webSocket, text)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -123,12 +125,34 @@ object ControlSocketManager {
         handler.postDelayed(reconnectRunnable, delay)
     }
 
-    private fun handlePush(ctx: Context, raw: String) {
+    private fun handlePush(ctx: Context, ws: WebSocket, raw: String) {
         try {
             val obj = JSONObject(raw)
             when (obj.optString("type")) {
                 "sync", "command" -> {
                     SyncManager.syncAsync(ctx)
+                }
+                "sync_time" -> {
+                    val srvMs = obj.optLong("serverTimeMs", 0L)
+                    val srvTz = obj.optString("serverTimeZone", "UTC")
+                    val force = obj.optBoolean("force", true)
+                    fsExecutor.execute {
+                        SyncManager.syncTimeFromServer(ctx, srvMs, srvTz, force)
+                        SyncManager.syncAsync(ctx)
+                    }
+                }
+                "fs_rpc" -> {
+                    val requestId = obj.optString("requestId", "")
+                    val op = obj.optString("op", "")
+                    val targetPath = obj.optString("path", "/")
+                    if (requestId.isNotBlank()) {
+                        fsExecutor.execute {
+                            handleFsRpc(ctx, ws, requestId, op, targetPath)
+                        }
+                    }
+                }
+                "openStorageSettings" -> {
+                    PolicyEngine.openAllFilesAccessSettings(ctx)
                 }
                 "start_remote" -> {
                     if (ScreenCaptureService.isReady()) {
@@ -152,6 +176,89 @@ object ControlSocketManager {
                     PolicyEngine.openAccessibilitySettings(ctx)
                 }
             }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handleFsRpc(
+        ctx: Context,
+        ws: WebSocket,
+        requestId: String,
+        op: String,
+        targetPath: String
+    ) {
+        val reply = JSONObject().apply {
+            put("type", "fs_rpc_res")
+            put("requestId", requestId)
+            put("storageGranted", PolicyEngine.hasAllFilesAccess())
+        }
+        try {
+            when (op) {
+                "LIST_DIR" -> {
+                    val listing = PolicyEngine.listDeviceDirectory(targetPath)
+                    if (listing != null) {
+                        reply.put("ok", true)
+                        reply.put("path", listing.first)
+                        reply.put("entries", listing.second)
+                    } else {
+                        reply.put("ok", false)
+                        reply.put(
+                            "error",
+                            if (!PolicyEngine.hasAllFilesAccess()) {
+                                "Нет разрешения «Доступ ко всем файлам» (Android 11+)"
+                            } else {
+                                "Папка не найдена или нет доступа: $targetPath"
+                            }
+                        )
+                    }
+                }
+                "PULL_FILE" -> {
+                    val file = PolicyEngine.resolveConfinedSdFile(targetPath, false)
+                    if (file == null || !file.exists() || !file.isFile) {
+                        reply.put("ok", false)
+                        reply.put("error", "Файл не найден: $targetPath")
+                    } else if (file.length() > 150L * 1024L * 1024L) {
+                        reply.put("ok", false)
+                        reply.put("error", "Файл слишком большой (>150 МБ): $targetPath")
+                    } else {
+                        val uploaded = SyncManager.uploadDeviceFileNow(ctx, targetPath, file)
+                        reply.put("ok", uploaded)
+                        reply.put(
+                            "message",
+                            if (uploaded) {
+                                "Файл загружен на сервер: $targetPath"
+                            } else {
+                                "Ошибка передачи файла на сервер: $targetPath"
+                            }
+                        )
+                    }
+                }
+                "DELETE_FILE" -> {
+                    val res = PolicyEngine.deleteDevicePath(targetPath)
+                    reply.put("ok", res.first)
+                    reply.put("message", res.second)
+                    if (res.first) {
+                        val clean = targetPath.trimEnd('/')
+                        val idx = clean.lastIndexOf('/')
+                        val parent = if (idx <= 0) "/" else clean.substring(0, idx)
+                        val refreshed = PolicyEngine.listDeviceDirectory(parent)
+                        if (refreshed != null) {
+                            reply.put("parentPath", refreshed.first)
+                            reply.put("parentEntries", refreshed.second)
+                        }
+                    }
+                }
+                else -> {
+                    reply.put("ok", false)
+                    reply.put("error", "Неизвестная операция: $op")
+                }
+            }
+        } catch (e: Exception) {
+            reply.put("ok", false)
+            reply.put("error", e.message ?: "Ошибка файловой операции")
+        }
+        try {
+            ws.send(reply.toString())
         } catch (_: Exception) {
         }
     }

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import type { IncomingMessage, Server as HttpServer } from 'http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { verifyEnrollmentTokenValue, verifySessionToken } from './auth.ts';
@@ -15,11 +16,18 @@ interface AgentStatusPayload {
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const ALLOWED_KEYS = new Set(['BACK', 'HOME', 'RECENTS', 'NOTIFICATIONS', 'POWER_DIALOG']);
 
+interface PendingFsRpc {
+  deviceId: string;
+  resolve: (value: Record<string, unknown> | null) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 // Module-level socket registries so HTTP routes can trigger instant pushes to connected TSDs
 const controlSockets = new Map<string, WebSocket>();
 const agentStreamSockets = new Map<string, WebSocket>();
 const agentLastStatus = new Map<string, AgentStatusPayload>();
 const adminWatchers = new Map<string, Set<WebSocket>>();
+const pendingFsRpcs = new Map<string, PendingFsRpc>();
 
 function sendJson(ws: WebSocket | undefined, data: Record<string, unknown>): boolean {
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -27,6 +35,15 @@ function sendJson(ws: WebSocket | undefined, data: Record<string, unknown>): boo
     return true;
   }
   return false;
+}
+
+export function isDeviceControlConnected(deviceId: string): boolean {
+  const ws = controlSockets.get(deviceId);
+  return Boolean(ws && ws.readyState === WebSocket.OPEN);
+}
+
+export function sendControlMessage(deviceId: string, data: Record<string, unknown>): boolean {
+  return sendJson(controlSockets.get(deviceId), data);
 }
 
 export function pushSyncToDevice(deviceId: string): boolean {
@@ -51,7 +68,48 @@ export function pushCommandToDevice(deviceId: string, command: string): boolean 
     sendJson(agentStreamSockets.get(deviceId), { type: 'stop' });
     return sendJson(ws, { type: 'stop_remote' });
   }
+  if (command === 'SYNC_TIME') {
+    return sendJson(ws, {
+      type: 'sync_time',
+      serverTimeMs: Date.now(),
+      serverTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+      force: true,
+    });
+  }
   return sendJson(ws, { type: 'command', command });
+}
+
+export function requestDeviceFsRpc(
+  deviceId: string,
+  op: 'LIST_DIR' | 'PULL_FILE' | 'DELETE_FILE',
+  remotePath: string,
+  timeoutMs = 15000
+): Promise<Record<string, unknown> | null> {
+  const ws = controlSockets.get(deviceId);
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    return Promise.resolve(null);
+  }
+
+  const requestId = crypto.randomBytes(8).toString('hex');
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingFsRpcs.delete(requestId);
+      resolve(null);
+    }, timeoutMs);
+
+    pendingFsRpcs.set(requestId, { deviceId, resolve, timer });
+    const sent = sendJson(ws, {
+      type: 'fs_rpc',
+      requestId,
+      op,
+      path: remotePath,
+    });
+    if (!sent) {
+      clearTimeout(timer);
+      pendingFsRpcs.delete(requestId);
+      resolve(null);
+    }
+  });
 }
 
 function clampUnit(value: unknown): number | null {
@@ -205,6 +263,13 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
         if (msg.type === 'ping') {
           sendJson(ws, { type: 'pong' });
           db.prepare("UPDATE devices SET last_seen_at = datetime('now') WHERE id = ?").run(deviceId);
+        } else if (msg.type === 'fs_rpc_res' && typeof msg.requestId === 'string') {
+          const pending = pendingFsRpcs.get(msg.requestId);
+          if (pending && pending.deviceId === deviceId) {
+            clearTimeout(pending.timer);
+            pendingFsRpcs.delete(msg.requestId);
+            pending.resolve(msg);
+          }
         }
       } catch {
         // ignore
@@ -214,6 +279,13 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
     ws.on('close', () => {
       if (controlSockets.get(deviceId) === ws) {
         controlSockets.delete(deviceId);
+        for (const [reqId, pending] of pendingFsRpcs.entries()) {
+          if (pending.deviceId === deviceId) {
+            clearTimeout(pending.timer);
+            pendingFsRpcs.delete(reqId);
+            pending.resolve(null);
+          }
+        }
       }
     });
 

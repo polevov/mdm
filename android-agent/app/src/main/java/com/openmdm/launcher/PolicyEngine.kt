@@ -1,6 +1,7 @@
 package com.openmdm.launcher
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.PendingIntent
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
@@ -9,14 +10,19 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiEnterpriseConfig
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSuggestion
 import android.os.Build
 import android.os.Environment
+import android.os.UserManager
 import android.provider.Settings
 import androidx.core.content.pm.PackageInfoCompat
+import java.util.Collections
+import java.util.TimeZone
+import kotlin.math.abs
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -63,7 +69,11 @@ object PolicyEngine {
     private val downloadClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .build()
+
+    private val installingPackages = Collections.synchronizedSet(mutableSetOf<String>())
 
     fun isDeviceOwner(context: Context): Boolean {
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
@@ -83,11 +93,51 @@ object PolicyEngine {
         } catch (_: Exception) {
         }
 
+        try {
+            dpm.setLockTaskPackages(admin, emptyArray())
+        } catch (_: Exception) {
+        }
+
         for (key in MANAGED_RESTRICTIONS) {
             try {
                 dpm.clearUserRestriction(admin, key)
             } catch (_: Exception) {
             }
+        }
+    }
+
+    fun ensureLockTaskAllowlist(context: Context, config: RemoteConfig, adminExit: Boolean): Boolean {
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        if (!dpm.isDeviceOwnerApp(context.packageName)) return false
+        val admin = adminComponent(context)
+
+        if (!config.lockTaskMode || adminExit) {
+            try {
+                dpm.setLockTaskPackages(admin, emptyArray())
+            } catch (_: Exception) {
+            }
+            return false
+        }
+
+        val allowlist = linkedSetOf(context.packageName)
+        config.apps
+            .filter { it.action == "allow" || it.action == "install" }
+            .forEach { allowlist.add(it.pkg) }
+        if (!config.blockSettings) {
+            allowlist.add("com.android.settings")
+        }
+
+        try {
+            dpm.setLockTaskPackages(admin, allowlist.toTypedArray())
+        } catch (e: Exception) {
+            SyncManager.sendLogAsync(context, "WARN", "setLockTaskPackages: ${e.message}")
+            return false
+        }
+
+        return try {
+            dpm.isLockTaskPermitted(context.packageName)
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -125,19 +175,7 @@ object PolicyEngine {
             }
 
             // 4. Multi-App Lock Task allowlist (Settings excluded when blockSettings=true without disabling it)
-            val allowlist = linkedSetOf(context.packageName)
-            config.apps
-                .filter { it.action == "allow" || it.action == "install" }
-                .forEach { allowlist.add(it.pkg) }
-            if (!config.blockSettings) {
-                allowlist.add("com.android.settings")
-            }
-
-            try {
-                dpm.setLockTaskPackages(admin, allowlist.toTypedArray())
-            } catch (e: Exception) {
-                SyncManager.sendLogAsync(context, "WARN", "setLockTaskPackages: ${e.message}")
-            }
+            ensureLockTaskAllowlist(context, config, adminExit)
 
             // 5. Lock Task UI features (Android 9+ / API 28+)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -213,13 +251,6 @@ object PolicyEngine {
                         grantRuntimePermissionQuietly(dpm, admin, app.pkg, Manifest.permission.CAMERA)
                         grantRuntimePermissionQuietly(dpm, admin, app.pkg, Manifest.permission.READ_EXTERNAL_STORAGE)
                         grantRuntimePermissionQuietly(dpm, admin, app.pkg, Manifest.permission.WRITE_EXTERNAL_STORAGE)
-
-                        if (app.action == "install" && !app.downloadUrl.isNullOrBlank()) {
-                            val currentCode = getInstalledVersionCode(pm, app.pkg)
-                            if (currentCode == null || currentCode < app.versionCode) {
-                                installApkSilently(context, app)
-                            }
-                        }
                     }
                     "uninstall" -> {
                         if (!PROTECTED_PACKAGES.contains(app.pkg) && getInstalledVersionCode(pm, app.pkg) != null) {
@@ -228,14 +259,42 @@ object PolicyEngine {
                     }
                 }
             }
+
             // 8b. Corporate Wi-Fi provisioning (WPA3-Enterprise / WPA2-Enterprise / PSK)
             if (config.wifiConfig.enabled && config.wifiConfig.ssid.isNotBlank()) {
                 applyWifiConfig(context, dpm, admin, config.wifiConfig)
             }
         }
 
+        // 8c. Install / update apps marked as "install" (silent for Device Owner, confirmation fallback otherwise)
+        val pm = context.packageManager
+        val installedApkPrefs = context.applicationContext.getSharedPreferences(
+            "openmdm_installed_apks",
+            Context.MODE_PRIVATE
+        )
+        for (app in config.apps) {
+            if (app.action != "install") continue
+            if (app.downloadUrl.isNullOrBlank()) {
+                SyncManager.sendLogAsync(
+                    context,
+                    "WARN",
+                    "Приложение ${app.pkg}: выбрана установка, но APK-файл не загружен на сервер"
+                )
+                continue
+            }
+            val currentCode = getInstalledVersionCode(pm, app.pkg)
+            val savedSha = installedApkPrefs.getString("sha_${app.pkg}", null)
+            val shaChanged = !app.sha256.isNullOrBlank() &&
+                !savedSha.isNullOrBlank() &&
+                !savedSha.equals(app.sha256, ignoreCase = true)
+            val needsInstall = currentCode == null || currentCode < app.versionCode || shaChanged
+            if (needsInstall) {
+                installApkSilently(context, app, store.serverUrl, isOwner, dpm, admin)
+            }
+        }
+
         // 9. Synchronize managed files via SHA-256 verification
-        syncManagedFiles(context, config.files)
+        syncManagedFiles(context, config.files, store.serverUrl)
     }
 
     private fun enableAccessibilityServiceIfPossible(
@@ -295,6 +354,131 @@ object PolicyEngine {
         try {
             appCtx.startActivity(intent)
         } catch (_: Exception) {
+        }
+    }
+
+    fun hasAllFilesAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
+
+    fun openAllFilesAccessSettings(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val appCtx = context.applicationContext
+        val store = ConfigStore(appCtx)
+        store.adminExitActive = true
+        temporarilyUnlockForAdmin(appCtx)
+        appCtx.sendBroadcast(Intent(SyncManager.ACTION_STATE_UPDATED).setPackage(appCtx.packageName))
+        try {
+            val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                data = Uri.parse("package:${appCtx.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appCtx.startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                val fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                appCtx.startActivity(fallback)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun syncTimeWithServer(
+        context: Context,
+        serverTimeMs: Long,
+        configuredTimeZone: String,
+        serverTimeZone: String,
+        force: Boolean = false
+    ): Pair<Boolean, String> {
+        if (serverTimeMs < 1_577_836_800_000L) {
+            return Pair(false, "Некорректная метка времени сервера")
+        }
+
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        val isOwner = dpm.isDeviceOwnerApp(context.packageName)
+        val admin = adminComponent(context)
+
+        val targetTz = when {
+            configuredTimeZone.equals("SERVER", ignoreCase = true) -> serverTimeZone.trim()
+            configuredTimeZone.isNotBlank() -> configuredTimeZone.trim()
+            else -> ""
+        }
+
+        val driftMs = abs(System.currentTimeMillis() - serverTimeMs)
+        var tzApplied = false
+
+        if (isOwner && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (targetTz.isNotBlank() && TimeZone.getAvailableIDs().contains(targetTz)) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        try {
+                            dpm.setAutoTimeZoneEnabled(admin, false)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    if (TimeZone.getDefault().id != targetTz) {
+                        tzApplied = dpm.setTimeZone(admin, targetTz)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            if (!force && driftMs <= 2000L) {
+                return Pair(
+                    true,
+                    if (tzApplied) "Часовой пояс обновлён ($targetTz), время точное" else "Время синхронизировано"
+                )
+            }
+
+            // Disable automatic network time so DevicePolicyManager.setTime() is allowed
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    dpm.setAutoTimeEnabled(admin, false)
+                } else {
+                    dpm.setAutoTimeRequired(admin, false)
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                Settings.Global.putInt(context.contentResolver, Settings.Global.AUTO_TIME, 0)
+            } catch (_: Exception) {
+            }
+
+            return try {
+                val ok = dpm.setTime(admin, serverTimeMs)
+                if (ok) {
+                    val driftSec = driftMs / 1000L
+                    val tzSuffix = if (tzApplied) ", пояс $targetTz" else ""
+                    Pair(true, "Время синхронизировано с сервером (сдвиг ${driftSec}с$tzSuffix)")
+                } else {
+                    Pair(false, "Система отклонила установку времени (проверьте авто-время на ТСД)")
+                }
+            } catch (e: Exception) {
+                Pair(false, "Ошибка установки времени: ${e.message}")
+            }
+        }
+
+        // Fallback for Android 7–8 (API < 28) if SET_TIME permission is granted
+        return try {
+            val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            am.setTime(serverTimeMs)
+            Pair(true, "Время синхронизировано (AlarmManager)")
+        } catch (_: Exception) {
+            Pair(
+                false,
+                if (!isOwner) {
+                    "Для синхронизации времени требуются права Device Owner"
+                } else {
+                    "Синхронизация времени через Device Owner поддерживается на Android 9+"
+                }
+            )
         }
     }
 
@@ -577,25 +761,156 @@ object PolicyEngine {
         }
     }
 
-    private fun installApkSilently(context: Context, app: RemoteApp) {
-        val url = app.downloadUrl ?: return
-        val cacheApk = File(context.cacheDir, "${app.pkg}_${app.versionCode}.apk")
+    private fun resolveServerFileUrl(rawUrl: String, serverBaseUrl: String): String {
+        val cleanBase = serverBaseUrl.trim().trimEnd('/')
+        val trimmed = rawUrl.trim()
+        if (cleanBase.startsWith("http://") || cleanBase.startsWith("https://")) {
+            val filesIdx = trimmed.indexOf("/files/")
+            if (filesIdx >= 0) {
+                return cleanBase + trimmed.substring(filesIdx)
+            }
+            if (trimmed.startsWith("/")) {
+                return cleanBase + trimmed
+            }
+        }
+        return trimmed
+    }
+
+    private fun clearInstallRestrictionsTemporarily(dpm: DevicePolicyManager, admin: ComponentName) {
         try {
-            SyncManager.sendLogAsync(context, "INFO", "Скачивание APK ${app.pkg} v${app.versionName}...")
-            downloadToFile(url, cacheApk)
+            dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)
+        } catch (_: Exception) {
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY)
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun ensurePackageInLockTaskAllowlist(
+        dpm: DevicePolicyManager,
+        admin: ComponentName,
+        pkg: String
+    ) {
+        try {
+            val current = dpm.getLockTaskPackages(admin)?.toMutableSet() ?: mutableSetOf()
+            if (current.add(pkg)) {
+                dpm.setLockTaskPackages(admin, current.toTypedArray())
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun installApkSilently(
+        context: Context,
+        app: RemoteApp,
+        serverBaseUrl: String,
+        isOwner: Boolean,
+        dpm: DevicePolicyManager,
+        admin: ComponentName
+    ) {
+        val rawUrl = app.downloadUrl ?: return
+        if (!installingPackages.add(app.pkg)) {
+            return
+        }
+
+        val safeFileName = app.pkg.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val cacheApk = File(context.cacheDir, "${safeFileName}_${app.versionCode}.apk")
+        try {
+            val resolvedUrl = resolveServerFileUrl(rawUrl, serverBaseUrl)
+            SyncManager.sendLogAsync(
+                context,
+                "INFO",
+                "Скачивание APK ${app.pkg} v${app.versionName} ($resolvedUrl)..."
+            )
+            downloadToFile(resolvedUrl, cacheApk)
+
+            if (!cacheApk.exists() || cacheApk.length() < 1024L) {
+                SyncManager.sendLogAsync(
+                    context,
+                    "ERROR",
+                    "Скачанный APK ${app.pkg} повреждён или пуст (${cacheApk.length()} Б)"
+                )
+                return
+            }
 
             if (!app.sha256.isNullOrBlank()) {
                 val actual = sha256File(cacheApk)
                 if (!actual.equals(app.sha256, ignoreCase = true)) {
-                    cacheApk.delete()
                     SyncManager.sendLogAsync(context, "ERROR", "Несовпадение SHA-256 для ${app.pkg}")
                     return
                 }
             }
 
-            val installer = context.packageManager.packageInstaller
+            val pm = context.packageManager
+            val archiveInfo = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageArchiveInfo(cacheApk.absolutePath, PackageManager.PackageInfoFlags.of(0))
+                } else {
+                    pm.getPackageArchiveInfo(cacheApk.absolutePath, 0)
+                }
+            } catch (_: Exception) {
+                null
+            }
+
+            val archivePkg = archiveInfo?.packageName?.takeIf { it.isNotBlank() }
+            val archiveVersionCode = archiveInfo?.let { PackageInfoCompat.getLongVersionCode(it) }
+            val effectivePkg = archivePkg ?: app.pkg
+
+            if (archivePkg != null && archivePkg != app.pkg) {
+                SyncManager.sendLogAsync(
+                    context,
+                    "WARN",
+                    "В каталоге указан пакет ${app.pkg}, а внутри APK — $archivePkg; устанавливаю $archivePkg"
+                )
+                if (isOwner) {
+                    ensurePackageInLockTaskAllowlist(dpm, admin, archivePkg)
+                }
+            }
+
+            // Re-check against true archive package & versionCode to avoid redundant reinstall loops
+            val installedEffectiveCode = getInstalledVersionCode(pm, effectivePkg)
+            val prefs = context.applicationContext.getSharedPreferences(
+                "openmdm_installed_apks",
+                Context.MODE_PRIVATE
+            )
+            val savedSha = prefs.getString("sha_$effectivePkg", null)
+            val targetCode = maxOf(app.versionCode, archiveVersionCode ?: 0L)
+            if (installedEffectiveCode != null && installedEffectiveCode >= targetCode) {
+                if (app.sha256.isNullOrBlank() || savedSha.equals(app.sha256, ignoreCase = true)) {
+                    if (!app.sha256.isNullOrBlank() && savedSha == null) {
+                        prefs.edit()
+                            .putString("sha_$effectivePkg", app.sha256)
+                            .putString("sha_${app.pkg}", app.sha256)
+                            .apply()
+                    }
+                    return
+                }
+            }
+
+            if (isOwner) {
+                // Temporarily lift install restrictions so OEM Android 9-14 ROMs never reject PackageInstaller
+                clearInstallRestrictionsTemporarily(dpm, admin)
+            }
+
+            val installer = pm.packageInstaller
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
-            params.setAppPackageName(app.pkg)
+            params.setAppPackageName(effectivePkg)
+            params.setSize(cacheApk.length())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                params.setPackageSource(PackageInstaller.PACKAGE_SOURCE_STORE)
+            }
+
             val sessionId = installer.createSession(params)
             val session = installer.openSession(sessionId)
 
@@ -607,7 +922,9 @@ object PolicyEngine {
                     s.fsync(out)
                 }
                 val intent = Intent(context, PackageInstallReceiver::class.java).apply {
-                    putExtra("pkg", app.pkg)
+                    putExtra("pkg", effectivePkg)
+                    putExtra("catalogPkg", app.pkg)
+                    putExtra("sha256", app.sha256 ?: "")
                     putExtra("actionType", "install")
                 }
                 val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -618,10 +935,15 @@ object PolicyEngine {
                 val pendingIntent = PendingIntent.getBroadcast(context, sessionId, intent, piFlags)
                 s.commit(pendingIntent.intentSender)
             }
-            SyncManager.sendLogAsync(context, "INFO", "Запущена тихая установка ${app.pkg} (${app.versionName})")
+            SyncManager.sendLogAsync(
+                context,
+                "INFO",
+                "Запущена установка $effectivePkg (${app.versionName}${if (!isOwner) ", требуется подтверждение" else ""})"
+            )
         } catch (e: Exception) {
             SyncManager.sendLogAsync(context, "ERROR", "Ошибка установки ${app.pkg}: ${e.message}")
         } finally {
+            installingPackages.remove(app.pkg)
             if (cacheApk.exists()) cacheApk.delete()
         }
     }
@@ -646,7 +968,7 @@ object PolicyEngine {
         }
     }
 
-    private fun syncManagedFiles(context: Context, files: List<RemoteFile>) {
+    private fun syncManagedFiles(context: Context, files: List<RemoteFile>, serverBaseUrl: String) {
         if (files.isEmpty()) return
 
         for (file in files) {
@@ -663,7 +985,8 @@ object PolicyEngine {
 
                 target.parentFile?.mkdirs()
                 val tmp = File(target.parentFile, ".${target.name}.tmp")
-                downloadToFile(file.downloadUrl, tmp)
+                val resolvedUrl = resolveServerFileUrl(file.downloadUrl, serverBaseUrl)
+                downloadToFile(resolvedUrl, tmp)
 
                 val downloadedHash = sha256File(tmp)
                 if (file.sha256.isNotBlank() && !downloadedHash.equals(file.sha256, ignoreCase = true)) {

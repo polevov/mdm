@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   Camera,
+  Check,
+  Clock,
+  Copy,
   Download,
   File as FileIcon,
   Folder,
   FolderUp,
+  Loader2,
   Lock,
   Monitor,
   Plus,
   RefreshCw,
   RotateCw,
+  Settings,
+  ShieldAlert,
   Terminal,
   Trash2,
   Unlock,
@@ -37,11 +43,15 @@ interface DevicesViewProps {
 
 interface DeviceDetailsState {
   device: DeviceRecord;
+  controlConnected?: boolean;
   commands: DeviceCommand[];
   dirListings: DeviceDirListing[];
   artifacts: DeviceArtifact[];
   logs: DeviceLogEntry[];
 }
+
+const ADB_STORAGE_CMD =
+  'adb shell appops set com.openmdm.launcher MANAGE_EXTERNAL_STORAGE allow';
 
 type DetailTab = 'files' | 'screenshots' | 'logs';
 
@@ -132,6 +142,10 @@ export function DevicesView({
 
   const [browsePath, setBrowsePath] = useState('/Download');
   const [manualFilePath, setManualFilePath] = useState('/Download/');
+  const [loadingDir, setLoadingDir] = useState(false);
+  const [busyFilePath, setBusyFilePath] = useState<string | null>(null);
+  const [storageGranted, setStorageGranted] = useState<boolean>(true);
+  const [copiedStorageAdb, setCopiedStorageAdb] = useState(false);
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
   const [confirmDeleteDeviceId, setConfirmDeleteDeviceId] = useState<string | null>(null);
   const [confirmClearScreenshots, setConfirmClearScreenshots] = useState(false);
@@ -152,7 +166,7 @@ export function DevicesView({
   });
 
   const fetchDetails = useCallback(
-    async (deviceId: string, silent = false) => {
+    async (deviceId: string, silent = false): Promise<DeviceDetailsState | null> => {
       if (!silent) setLoadingDetails(true);
       try {
         const data = await apiRequest<DeviceDetailsState>(
@@ -160,10 +174,12 @@ export function DevicesView({
           token
         );
         setSelectedDetails(data);
+        return data;
       } catch (err) {
         if (!silent) {
-          onNotify(err instanceof Error ? err.message : 'Ошибка загрузки карточки ТСД', 'err');
+          onNotify(err instanceof Error ? err.message : 'Ошибка загрузки карточки устройства', 'err');
         }
+        return null;
       } finally {
         if (!silent) setLoadingDetails(false);
       }
@@ -176,12 +192,12 @@ export function DevicesView({
     selectedDetails?.commands.some((cmd) => cmd.status === 'pending')
   );
 
-  // Auto-poll device details every 4s while remote commands are awaiting execution on the terminal
+  // Fast auto-poll every 1.5s while queued fallback commands are pending
   useEffect(() => {
     if (!selectedDeviceId || !hasPendingCommands) return;
     const timer = setInterval(() => {
       fetchDetails(selectedDeviceId, true);
-    }, 4000);
+    }, 1500);
     return () => clearInterval(timer);
   }, [selectedDeviceId, hasPendingCommands, fetchDetails]);
 
@@ -256,6 +272,55 @@ export function DevicesView({
     }
   };
 
+  const loadDirLive = useCallback(
+    async (deviceId: string, targetPath: string, quiet = false) => {
+      const normalized = targetPath.trim().startsWith('/')
+        ? targetPath.trim()
+        : `/${targetPath.trim()}`;
+      setBrowsePath(normalized);
+      setLoadingDir(true);
+      try {
+        const res = await apiRequest<{
+          mode: 'live' | 'queued';
+          ok: boolean;
+          storageGranted?: boolean;
+          error?: string;
+          dirListings?: DeviceDirListing[];
+        }>(`/api/devices/${encodeURIComponent(deviceId)}/fs/list`, token, {
+          method: 'POST',
+          body: JSON.stringify({ path: normalized }),
+        });
+
+        if (typeof res.storageGranted === 'boolean') {
+          setStorageGranted(res.storageGranted);
+        }
+        if (res.dirListings) {
+          setSelectedDetails((prev) =>
+            prev && prev.device.id === deviceId ? { ...prev, dirListings: res.dirListings! } : prev
+          );
+        }
+
+        if (res.mode === 'live') {
+          if (!res.ok) {
+            onNotify(res.error || 'Папка не найдена или нет доступа', 'err');
+          }
+        } else if (!quiet) {
+          onNotify(
+            `Запрошен список /sdcard${normalized === '/' ? '' : normalized} (ожидает связи с устройством)`
+          );
+          await fetchDetails(deviceId, true);
+        }
+      } catch (err) {
+        if (!quiet) {
+          onNotify(err instanceof Error ? err.message : 'Ошибка чтения папки', 'err');
+        }
+      } finally {
+        setLoadingDir(false);
+      }
+    },
+    [token, onNotify, fetchDetails]
+  );
+
   const handleOpenDetails = async (
     deviceId: string,
     tab: DetailTab = 'files',
@@ -265,53 +330,130 @@ export function DevicesView({
     setAutoConnectRemote(startRemote);
     setConfirmDeletePath(null);
     setConfirmClearScreenshots(false);
-    await fetchDetails(deviceId, false);
+    setStorageGranted(true);
+    const data = await fetchDetails(deviceId, false);
+    if (tab === 'files' && data?.controlConnected) {
+      void loadDirLive(deviceId, browsePath, true);
+    }
   };
 
   const handleRequestDir = async (targetPath: string) => {
     if (!selectedDetails) return;
-    const normalized = targetPath.trim().startsWith('/')
-      ? targetPath.trim()
-      : `/${targetPath.trim()}`;
-    setBrowsePath(normalized);
-    await sendCommand(
-      selectedDetails.device.id,
-      'LIST_DIR',
-      { path: normalized },
-      `Запрошен список файлов /sdcard${normalized === '/' ? '' : normalized}`
-    );
+    await loadDirLive(selectedDetails.device.id, targetPath, false);
   };
 
   const handleParentDir = () => {
     const clean = browsePath.replace(/\/+$/, '');
     if (!clean || clean === '/') {
-      handleRequestDir('/');
+      void handleRequestDir('/');
       return;
     }
     const idx = clean.lastIndexOf('/');
     const parent = idx <= 0 ? '/' : clean.slice(0, idx);
-    handleRequestDir(parent);
+    void handleRequestDir(parent);
   };
 
   const handlePullFile = async (remotePath: string) => {
     if (!selectedDetails) return;
-    await sendCommand(
-      selectedDetails.device.id,
-      'PULL_FILE',
-      { path: remotePath },
-      `Запрошено скачивание ${remotePath} с терминала`
-    );
+    const deviceId = selectedDetails.device.id;
+    setBusyFilePath(remotePath);
+    try {
+      const res = await apiRequest<{
+        mode: 'live' | 'queued';
+        ok: boolean;
+        message?: string;
+        artifacts?: DeviceArtifact[];
+      }>(`/api/devices/${encodeURIComponent(deviceId)}/fs/pull`, token, {
+        method: 'POST',
+        body: JSON.stringify({ path: remotePath }),
+      });
+
+      if (res.artifacts) {
+        setSelectedDetails((prev) =>
+          prev && prev.device.id === deviceId ? { ...prev, artifacts: res.artifacts! } : prev
+        );
+      }
+      if (res.mode === 'live') {
+        onNotify(
+          res.message || (res.ok ? `Файл ${remotePath} загружен на сервер` : 'Ошибка скачивания'),
+          res.ok ? 'ok' : 'err'
+        );
+      } else {
+        onNotify(res.message || `Запрошено скачивание ${remotePath}`);
+        await fetchDetails(deviceId, true);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Ошибка скачивания файла', 'err');
+    } finally {
+      setBusyFilePath(null);
+    }
   };
 
   const handleDeleteRemotePath = async (remotePath: string) => {
     if (!selectedDetails) return;
+    const deviceId = selectedDetails.device.id;
     setConfirmDeletePath(null);
-    await sendCommand(
-      selectedDetails.device.id,
-      'DELETE_FILE',
-      { path: remotePath },
-      `Команда удаления ${remotePath} отправлена на терминал`
-    );
+    setBusyFilePath(remotePath);
+    try {
+      const res = await apiRequest<{
+        mode: 'live' | 'queued';
+        ok: boolean;
+        message?: string;
+        dirListings?: DeviceDirListing[];
+      }>(`/api/devices/${encodeURIComponent(deviceId)}/fs/delete`, token, {
+        method: 'POST',
+        body: JSON.stringify({ path: remotePath }),
+      });
+
+      if (res.dirListings) {
+        setSelectedDetails((prev) =>
+          prev && prev.device.id === deviceId ? { ...prev, dirListings: res.dirListings! } : prev
+        );
+      }
+      if (res.mode === 'live') {
+        onNotify(
+          res.message || (res.ok ? `Удалено: ${remotePath}` : 'Ошибка удаления'),
+          res.ok ? 'ok' : 'err'
+        );
+      } else {
+        onNotify(res.message || `Команда удаления ${remotePath} поставлена в очередь`);
+        await fetchDetails(deviceId, true);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Ошибка удаления файла', 'err');
+    } finally {
+      setBusyFilePath(null);
+    }
+  };
+
+  const handleOpenStorageSettings = async () => {
+    if (!selectedDetails) return;
+    try {
+      const res = await apiRequest<{ ok: boolean }>(
+        `/api/devices/${encodeURIComponent(selectedDetails.device.id)}/fs/open-storage-settings`,
+        token,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      if (res.ok) {
+        onNotify(
+          'На устройстве открыт экран «Доступ ко всем файлам» — включите тумблер для OpenMDM'
+        );
+      } else {
+        onNotify('Устройство не подключено к каналу управления', 'err');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Ошибка отправки запроса', 'err');
+    }
+  };
+
+  const handleCopyStorageAdb = async () => {
+    try {
+      await navigator.clipboard.writeText(ADB_STORAGE_CMD);
+      setCopiedStorageAdb(true);
+      setTimeout(() => setCopiedStorageAdb(false), 1800);
+    } catch {
+      onNotify('Не удалось скопировать команду', 'err');
+    }
   };
 
   const handleDownloadArtifact = async (deviceId: string, artifact: DeviceArtifact) => {
@@ -444,7 +586,7 @@ export function DevicesView({
                 type="text"
                 value={newLabel}
                 onChange={(e) => setNewLabel(e.target.value)}
-                placeholder="Зона приёмки, Sunmi L2s"
+                placeholder="Зона приёмки, Склад №1"
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
               />
             </div>
@@ -692,11 +834,27 @@ export function DevicesView({
               </button>
               <button
                 type="button"
+                onClick={() =>
+                  sendCommand(
+                    selectedDetails.device.id,
+                    'SYNC_TIME',
+                    {},
+                    'Запрос синхронизации времени отправлен на устройство'
+                  )
+                }
+                title="Синхронизировать системное время устройства с сервером"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+              >
+                <Clock className="h-3.5 w-3.5" />
+                <span>Время</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => sendCommand(selectedDetails.device.id, 'EXIT_KIOSK')}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
               >
                 <Unlock className="h-3.5 w-3.5" />
-                <span>Разблокировать ТСД</span>
+                <span>Разблокировать</span>
               </button>
               <button
                 type="button"
@@ -764,16 +922,26 @@ export function DevicesView({
             <div className="space-y-6">
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h4 className="text-xs font-semibold text-slate-800">
-                    Проводник памяти терминала (/sdcard)
-                  </h4>
+                  <div className="flex items-center gap-2">
+                    <h4 className="text-xs font-semibold text-slate-800">
+                      Проводник памяти устройства (/sdcard)
+                    </h4>
+                    <span
+                      className={`text-[11px] font-medium ${
+                        selectedDetails.controlConnected ? 'text-emerald-700' : 'text-slate-400'
+                      }`}
+                    >
+                      {selectedDetails.controlConnected ? '· прямой доступ' : '· через очередь'}
+                    </span>
+                  </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {['/', '/Download', '/Documents', '/DCIM'].map((preset) => (
                       <button
                         key={preset}
                         type="button"
+                        disabled={loadingDir}
                         onClick={() => handleRequestDir(preset)}
-                        className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-[11px] text-slate-700 hover:bg-slate-100 cursor-pointer"
+                        className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-[11px] text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
                       >
                         {preset}
                       </button>
@@ -781,12 +949,69 @@ export function DevicesView({
                   </div>
                 </div>
 
-                <div className="flex flex-wrap gap-2">
+                {!storageGranted && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50/90 p-3 space-y-2">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="flex items-start gap-2 min-w-0">
+                        <ShieldAlert className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+                        <div className="space-y-0.5">
+                          <p className="text-xs font-semibold text-amber-950">
+                            На Android 11+ не выдано право «Доступ ко всем файлам»
+                          </p>
+                          <p className="text-[11px] text-amber-900">
+                            Без этого права Android скрывает не-медиа файлы (XML, JSON, CSV, APK) и
+                            блокирует удаление. Откройте настройки на устройстве или выполните
+                            команду ADB ниже.
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleOpenStorageSettings}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Settings className="h-3.5 w-3.5" />
+                        <span>Открыть доступ к файлам на ТСД</span>
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200/80 bg-white px-2.5 py-1.5">
+                      <code className="font-mono text-[11px] text-slate-800 break-all">
+                        {ADB_STORAGE_CMD}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={handleCopyStorageAdb}
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0"
+                      >
+                        {copiedStorageAdb ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-600" />
+                            <span>Скопировано</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            <span>Копировать</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleRequestDir(browsePath);
+                  }}
+                  className="flex flex-wrap gap-2"
+                >
                   <button
                     type="button"
+                    disabled={loadingDir}
                     onClick={handleParentDir}
                     title="На уровень выше"
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                   >
                     <FolderUp className="h-3.5 w-3.5" />
                     <span>Вверх</span>
@@ -799,23 +1024,27 @@ export function DevicesView({
                     className="flex-1 min-w-[180px] rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs focus:border-blue-600 focus:outline-none"
                   />
                   <button
-                    type="button"
-                    onClick={() => handleRequestDir(browsePath)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                    type="submit"
+                    disabled={loadingDir}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer whitespace-nowrap"
                   >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    <span>Запросить список</span>
+                    {loadingDir ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    <span>{loadingDir ? 'Чтение...' : 'Открыть'}</span>
                   </button>
-                </div>
+                </form>
 
                 {selectedDetails.dirListings.length > 1 && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
-                    <span>Полученные папки:</span>
+                    <span>Недавние папки:</span>
                     {selectedDetails.dirListings.map((l) => (
                       <button
                         key={l.path}
                         type="button"
-                        onClick={() => setBrowsePath(l.path)}
+                        onClick={() => handleRequestDir(l.path)}
                         className={`rounded-md border px-2 py-0.5 font-mono cursor-pointer ${
                           currentListing?.path === l.path
                             ? 'border-slate-900 bg-slate-900 text-white'
@@ -835,87 +1064,101 @@ export function DevicesView({
                         /sdcard{currentListing.path === '/' ? '' : currentListing.path}
                       </span>
                       <span className="font-mono tabular-nums">
-                        Обновлено: {formatDateTime(currentListing.updatedAt)}
+                        {loadingDir
+                          ? 'Обновление...'
+                          : `Обновлено: ${formatDateTime(currentListing.updatedAt)}`}
                       </span>
                     </div>
                     {currentListing.entries.length === 0 ? (
                       <div className="p-6 text-center text-xs text-slate-500">Папка пуста</div>
                     ) : (
                       <div className="max-h-72 overflow-y-auto divide-y divide-slate-100">
-                        {currentListing.entries.map((entry) => (
-                          <div
-                            key={entry.path}
-                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-slate-50/70"
-                          >
-                            <div className="flex items-center gap-2 min-w-0 flex-1">
-                              {entry.isDirectory ? (
-                                <button
-                                  type="button"
-                                  onClick={() => handleRequestDir(entry.path)}
-                                  className="inline-flex items-center gap-2 font-medium text-slate-900 hover:text-blue-700 truncate cursor-pointer"
-                                >
-                                  <Folder className="h-4 w-4 text-slate-500 shrink-0" />
-                                  <span className="truncate">{entry.name}</span>
-                                </button>
-                              ) : (
-                                <div className="inline-flex items-center gap-2 text-slate-800 truncate">
-                                  <FileIcon className="h-3.5 w-3.5 text-slate-400 shrink-0" />
-                                  <span className="truncate font-mono">{entry.name}</span>
-                                </div>
-                              )}
-                            </div>
+                        {currentListing.entries.map((entry) => {
+                          const isBusy = busyFilePath === entry.path;
+                          return (
+                            <div
+                              key={entry.path}
+                              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-slate-50/70"
+                            >
+                              <div className="flex items-center gap-2 min-w-0 flex-1">
+                                {entry.isDirectory ? (
+                                  <button
+                                    type="button"
+                                    disabled={loadingDir}
+                                    onClick={() => handleRequestDir(entry.path)}
+                                    className="inline-flex items-center gap-2 font-medium text-slate-900 hover:text-blue-700 truncate cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Folder className="h-4 w-4 text-slate-500 shrink-0" />
+                                    <span className="truncate">{entry.name}</span>
+                                  </button>
+                                ) : (
+                                  <div className="inline-flex items-center gap-2 text-slate-800 truncate">
+                                    <FileIcon className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                                    <span className="truncate font-mono">{entry.name}</span>
+                                  </div>
+                                )}
+                              </div>
 
-                            <div className="flex items-center gap-3 shrink-0">
-                              <span className="font-mono text-[11px] tabular-nums text-slate-500">
-                                {entry.isDirectory ? 'папка' : formatBytes(entry.size)}
-                              </span>
-                              {!entry.isDirectory && (
-                                <button
-                                  type="button"
-                                  onClick={() => handlePullFile(entry.path)}
-                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
-                                >
-                                  <Download className="h-3 w-3" />
-                                  <span>Забрать</span>
-                                </button>
-                              )}
-                              {confirmDeletePath === entry.path ? (
-                                <div className="flex items-center gap-1">
+                              <div className="flex items-center gap-3 shrink-0">
+                                <span className="font-mono text-[11px] tabular-nums text-slate-500">
+                                  {entry.isDirectory ? 'папка' : formatBytes(entry.size)}
+                                </span>
+                                {!entry.isDirectory && (
                                   <button
                                     type="button"
-                                    onClick={() => handleDeleteRemotePath(entry.path)}
-                                    className="rounded-md bg-red-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-red-700 cursor-pointer"
+                                    disabled={isBusy}
+                                    onClick={() => handlePullFile(entry.path)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
                                   >
-                                    Удалить
+                                    {isBusy ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Download className="h-3 w-3" />
+                                    )}
+                                    <span>{isBusy ? 'Загрузка...' : 'Забрать'}</span>
                                   </button>
+                                )}
+                                {confirmDeletePath === entry.path ? (
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => handleDeleteRemotePath(entry.path)}
+                                      className="rounded-md bg-red-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                                    >
+                                      Удалить
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeletePath(null)}
+                                      className="rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100 cursor-pointer"
+                                    >
+                                      Отмена
+                                    </button>
+                                  </div>
+                                ) : (
                                   <button
                                     type="button"
-                                    onClick={() => setConfirmDeletePath(null)}
-                                    className="rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100 cursor-pointer"
+                                    disabled={isBusy}
+                                    onClick={() => setConfirmDeletePath(entry.path)}
+                                    title="Удалить с устройства"
+                                    className="rounded-md border border-slate-200 p-1 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-700 disabled:opacity-50 cursor-pointer"
                                   >
-                                    Отмена
+                                    <Trash2 className="h-3 w-3" />
                                   </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeletePath(entry.path)}
-                                  title="Удалить с терминала"
-                                  className="rounded-md border border-slate-200 p-1 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-700 cursor-pointer"
-                                >
-                                  <Trash2 className="h-3 w-3" />
-                                </button>
-                              )}
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>
                 ) : (
                   <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 text-xs text-slate-600">
-                    Нажмите «Запросить список», чтобы терминал прислал содержимое выбранной папки на
-                    следующем цикле синхронизации.
+                    {loadingDir
+                      ? 'Чтение списка файлов с устройства...'
+                      : 'Нажмите «Открыть» или выберите папку выше, чтобы мгновенно просмотреть файлы на устройстве.'}
                   </div>
                 )}
 

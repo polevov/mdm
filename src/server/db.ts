@@ -77,6 +77,8 @@ db.exec(`
     clear_quick_settings_tiles INTEGER NOT NULL DEFAULT 1,
     disable_sunmi_remote_control INTEGER NOT NULL DEFAULT 0,
     keep_screen_on INTEGER NOT NULL DEFAULT 0,
+    sync_time_with_server INTEGER NOT NULL DEFAULT 1,
+    time_zone TEXT NOT NULL DEFAULT '',
     sync_interval_sec INTEGER NOT NULL DEFAULT 120,
     admin_pin TEXT NOT NULL DEFAULT '1234',
     restrictions_json TEXT NOT NULL DEFAULT '[]',
@@ -176,6 +178,12 @@ const cfgColumns = (
 ).map((c) => c.name);
 if (!cfgColumns.includes('wifi_config_json')) {
   db.exec("ALTER TABLE configurations ADD COLUMN wifi_config_json TEXT NOT NULL DEFAULT '{}'");
+}
+if (!cfgColumns.includes('sync_time_with_server')) {
+  db.exec('ALTER TABLE configurations ADD COLUMN sync_time_with_server INTEGER NOT NULL DEFAULT 1');
+}
+if (!cfgColumns.includes('time_zone')) {
+  db.exec("ALTER TABLE configurations ADD COLUMN time_zone TEXT NOT NULL DEFAULT ''");
 }
 
 export const DEFAULT_WIFI_CONFIG: WifiEnterpriseProfile = {
@@ -466,6 +474,9 @@ export function getConfigurationById(id: number, baseUrl: string): Configuration
     clearQuickSettingsTiles: Boolean(row.clear_quick_settings_tiles),
     disableSunmiRemoteControl: Boolean(row.disable_sunmi_remote_control),
     keepScreenOn: Boolean(row.keep_screen_on),
+    syncTimeWithServer:
+      row.sync_time_with_server !== undefined ? Boolean(row.sync_time_with_server) : true,
+    timeZone: String(row.time_zone || ''),
     syncIntervalSec: Number(row.sync_interval_sec || 120),
     adminPin: String(row.admin_pin || '1234'),
     restrictions,

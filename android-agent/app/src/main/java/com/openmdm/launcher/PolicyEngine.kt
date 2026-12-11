@@ -106,6 +106,39 @@ object PolicyEngine {
         }
     }
 
+    @Suppress("DEPRECATION")
+    fun clearDeviceOwner(context: Context): Pair<Boolean, String> {
+        val appCtx = context.applicationContext
+        val dpm = appCtx.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        if (!dpm.isDeviceOwnerApp(appCtx.packageName)) {
+            return Pair(true, "Права Device Owner уже сняты — приложение можно удалять")
+        }
+        val admin = adminComponent(appCtx)
+        val store = ConfigStore(appCtx)
+        store.adminExitActive = true
+
+        // Stop active remote streaming & release all kiosk / policy locks first
+        RemoteControlSession.stop(appCtx)
+        temporarilyUnlockForAdmin(appCtx)
+        try {
+            dpm.clearPackagePersistentPreferredActivities(admin, appCtx.packageName)
+        } catch (_: Exception) {
+        }
+
+        return try {
+            dpm.clearDeviceOwnerApp(appCtx.packageName)
+            appCtx.sendBroadcast(
+                Intent(SyncManager.ACTION_STATE_UPDATED).setPackage(appCtx.packageName)
+            )
+            Pair(
+                true,
+                "Права Device Owner сняты — теперь OpenMDM можно удалить через Настройки или adb uninstall com.openmdm.launcher"
+            )
+        } catch (e: Exception) {
+            Pair(false, "Не удалось снять Device Owner: ${e.message}")
+        }
+    }
+
     fun ensureLockTaskAllowlist(context: Context, config: RemoteConfig, adminExit: Boolean): Boolean {
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         if (!dpm.isDeviceOwnerApp(context.packageName)) return false

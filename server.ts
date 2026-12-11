@@ -374,6 +374,7 @@ app.post('/api/devices/:id/command', requireAdmin, (req, res) => {
     'SCREENSHOT',
     'START_REMOTE_CONTROL',
     'STOP_REMOTE_CONTROL',
+    'CLEAR_DEVICE_OWNER',
   ];
   if (!command || !allowed.includes(command)) {
     res.status(400).json({ error: 'Неизвестная команда' });

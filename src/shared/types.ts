@@ -127,7 +127,8 @@ export type DeviceCommandType =
   | 'DELETE_FILE'
   | 'SCREENSHOT'
   | 'START_REMOTE_CONTROL'
-  | 'STOP_REMOTE_CONTROL';
+  | 'STOP_REMOTE_CONTROL'
+  | 'CLEAR_DEVICE_OWNER';
 
 export type RemoteControlInputEvent =
   | { type: 'tap'; x: number; y: number }

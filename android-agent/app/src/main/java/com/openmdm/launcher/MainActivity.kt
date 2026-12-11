@@ -585,7 +585,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAdminActionsDialog() {
-        val items = arrayOf(
+        val isOwner = PolicyEngine.isDeviceOwner(this)
+        val items = mutableListOf(
             "Разблокировать ТСД и показать ВСЕ приложения",
             "Открыть системные Настройки Android",
             if (ScreenCaptureService.isReady()) "Трансляция экрана (MediaProjection): активна" else "Выдать разрешение на экран и скриншоты",
@@ -594,10 +595,15 @@ class MainActivity : AppCompatActivity() {
             "Принудительная синхронизация",
             "Вернуть блокировку киоска"
         )
+        if (isOwner) {
+            items.add("Снять Device Owner (для удаления OpenMDM)")
+        } else {
+            items.add("Удалить OpenMDM (открыть карточку приложения)")
+        }
 
         AlertDialog.Builder(this)
             .setTitle("Меню администратора OpenMDM")
-            .setItems(items) { _, which ->
+            .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
                     0 -> unlockForAdmin(openAllApps = true)
                     1 -> {
@@ -623,10 +629,61 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     6 -> relockKiosk()
+                    7 -> {
+                        if (isOwner) {
+                            confirmClearDeviceOwnerDialog()
+                        } else {
+                            openSelfAppSettings()
+                        }
+                    }
                 }
             }
             .setNegativeButton("Закрыть", null)
             .show()
+    }
+
+    private fun confirmClearDeviceOwnerDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("Снять права Device Owner?")
+            .setMessage(
+                "Все ограничения киоска будут сняты, а OpenMDM перестанет быть Device Owner. " +
+                    "После этого приложение можно удалить через Настройки или adb uninstall без сброса к заводским.\n\n" +
+                    "Для повторного включения Device Owner потребуется команда adb или сброс устройства."
+            )
+            .setPositiveButton("Снять Device Owner") { _, _ ->
+                try {
+                    stopLockTask()
+                } catch (_: Exception) {
+                }
+                val (ok, msg) = PolicyEngine.clearDeviceOwner(this)
+                SyncManager.sendLogAsync(this, if (ok) "WARN" else "ERROR", msg)
+                SyncManager.syncAsync(this)
+                renderUi()
+                if (ok) {
+                    AlertDialog.Builder(this)
+                        .setTitle("Device Owner снят")
+                        .setMessage("Теперь OpenMDM можно удалить в Настройках или командой:\nadb uninstall com.openmdm.launcher")
+                        .setPositiveButton("Открыть удаление") { _, _ -> openSelfAppSettings() }
+                        .setNegativeButton("Закрыть", null)
+                        .show()
+                } else {
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun openSelfAppSettings() {
+        try {
+            val intent = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = android.net.Uri.parse("package:$packageName")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            startActivity(Intent(android.provider.Settings.ACTION_SETTINGS))
+        }
     }
 
     private fun showServerConfigDialog() {

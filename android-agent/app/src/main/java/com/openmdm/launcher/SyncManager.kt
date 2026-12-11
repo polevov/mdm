@@ -338,6 +338,12 @@ object SyncManager {
                 resultMessage = "Удалённое управление остановлено"
                 sendLogAsync(context, "INFO", resultMessage)
             }
+            "CLEAR_DEVICE_OWNER" -> {
+                val res = PolicyEngine.clearDeviceOwner(context)
+                ok = res.first
+                resultMessage = res.second
+                sendLogAsync(context, if (ok) "WARN" else "ERROR", resultMessage)
+            }
         }
         ackCommand(store, cmd.id, ok, resultMessage)
     }

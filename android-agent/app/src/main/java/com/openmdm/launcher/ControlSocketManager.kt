@@ -170,7 +170,7 @@ object ControlSocketManager {
                     }
                 }
                 "stop_remote" -> {
-                    RemoteControlSession.stop()
+                    RemoteControlSession.stop(ctx)
                 }
                 "openAccessibility" -> {
                     PolicyEngine.openAccessibilitySettings(ctx)

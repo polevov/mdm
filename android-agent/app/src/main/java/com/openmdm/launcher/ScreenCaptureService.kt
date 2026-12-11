@@ -34,6 +34,7 @@ class ScreenCaptureService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        runningService = this
         startForeground(NOTIFICATION_ID, buildNotification())
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -49,37 +50,85 @@ class ScreenCaptureService : Service() {
 
         if (resultCode == Activity.RESULT_OK && resultData != null) {
             try {
+                cancelPendingAction()
                 stopLiveStream()
-                projection?.stop()
+                try {
+                    projection?.stop()
+                } catch (_: Exception) {
+                }
                 val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 projection = mpm.getMediaProjection(resultCode, resultData)
                 SyncManager.sendLogAsync(this, "INFO", "Разрешение на скриншоты и удалённое управление активно")
 
                 val appCtx = applicationContext
                 if (startRemote) {
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        RemoteControlSession.start(appCtx)
-                    }, 350L)
+                    val runnable = Runnable {
+                        pendingAction = null
+                        if (projection != null) {
+                            RemoteControlSession.start(appCtx)
+                        }
+                    }
+                    pendingAction = runnable
+                    mainHandler.postDelayed(runnable, 350L)
                 } else if (captureNow) {
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        SyncManager.captureAndUploadScreenshotAsync(appCtx)
-                    }, 350L)
+                    val runnable = Runnable {
+                        pendingAction = null
+                        SyncManager.captureAndUploadScreenshotAsync(appCtx) {
+                            if (!RemoteControlSession.isActive()) {
+                                stopProjectionAndService(appCtx)
+                            }
+                        }
+                    }
+                    pendingAction = runnable
+                    mainHandler.postDelayed(runnable, 350L)
                 }
             } catch (e: Exception) {
                 SyncManager.sendLogAsync(this, "ERROR", "MediaProjection init: ${e.message}")
+                stopForegroundAndSelf()
             }
+        } else {
+            stopForegroundAndSelf()
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    private fun stopForegroundAndSelf() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            stopSelf()
+        } catch (_: Exception) {
+        }
     }
 
     override fun onDestroy() {
+        cancelPendingAction()
         stopLiveStream()
         try {
             projection?.stop()
         } catch (_: Exception) {
         }
         projection = null
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Exception) {
+        }
+        if (runningService === this) {
+            runningService = null
+        }
         super.onDestroy()
     }
 
@@ -114,6 +163,14 @@ class ScreenCaptureService : Service() {
         private const val CHANNEL_ID = "openmdm_screen_capture"
         private const val NOTIFICATION_ID = 4102
 
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        @Volatile
+        private var pendingAction: Runnable? = null
+
+        @Volatile
+        private var runningService: ScreenCaptureService? = null
+
         @Volatile
         private var projection: MediaProjection? = null
 
@@ -128,7 +185,39 @@ class ScreenCaptureService : Service() {
         @Volatile
         private var liveThread: HandlerThread? = null
 
+        private fun cancelPendingAction() {
+            val pending = pendingAction
+            pendingAction = null
+            if (pending != null) {
+                mainHandler.removeCallbacks(pending)
+            }
+        }
+
         fun isReady(): Boolean = projection != null
+
+        fun stopProjectionAndService(context: Context? = null) {
+            cancelPendingAction()
+            stopLiveStream()
+            val mp = projection
+            projection = null
+            try {
+                mp?.stop()
+            } catch (_: Exception) {
+            }
+            mainHandler.post {
+                try {
+                    runningService?.stopForegroundAndSelf()
+                } catch (_: Exception) {
+                }
+                val ctx = context?.applicationContext ?: runningService?.applicationContext
+                if (ctx != null) {
+                    try {
+                        ctx.stopService(Intent(ctx, ScreenCaptureService::class.java))
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
 
         fun setActiveActivity(activity: Activity?) {
             activeActivityRef = if (activity != null) WeakReference(activity) else null

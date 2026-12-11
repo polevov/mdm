@@ -38,15 +38,19 @@ object SyncManager {
         }
     }
 
-    fun captureAndUploadScreenshotAsync(context: Context) {
+    fun captureAndUploadScreenshotAsync(context: Context, onDone: (() -> Unit)? = null) {
         val appCtx = context.applicationContext
         executor.execute {
-            val store = ConfigStore(appCtx)
-            if (!store.isConfigured()) return@execute
-            val jpeg = ScreenCaptureService.captureScreenJpeg(appCtx)
-                ?: ScreenCaptureService.captureFallbackViewJpeg()
-            if (jpeg != null) {
-                uploadScreenshot(store, jpeg)
+            try {
+                val store = ConfigStore(appCtx)
+                if (!store.isConfigured()) return@execute
+                val jpeg = ScreenCaptureService.captureScreenJpeg(appCtx)
+                    ?: ScreenCaptureService.captureFallbackViewJpeg()
+                if (jpeg != null) {
+                    uploadScreenshot(store, jpeg)
+                }
+            } finally {
+                onDone?.invoke()
             }
         }
     }
@@ -330,7 +334,7 @@ object SyncManager {
                 sendLogAsync(context, "INFO", resultMessage)
             }
             "STOP_REMOTE_CONTROL" -> {
-                RemoteControlSession.stop()
+                RemoteControlSession.stop(context)
                 resultMessage = "Удалённое управление остановлено"
                 sendLogAsync(context, "INFO", resultMessage)
             }

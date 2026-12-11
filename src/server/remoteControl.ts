@@ -448,6 +448,7 @@ export function attachRemoteControlWs(httpServer: HttpServer): void {
           if (agentWs && agentWs.readyState === WebSocket.OPEN) {
             sendJson(agentWs, { type: 'stop' });
           }
+          sendJson(controlSockets.get(deviceId), { type: 'stop_remote' });
         }
       }
     });

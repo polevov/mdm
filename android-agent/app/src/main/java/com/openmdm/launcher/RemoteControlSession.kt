@@ -65,7 +65,7 @@ object RemoteControlSession {
         val store = ConfigStore(appCtx)
         if (!store.isConfigured()) return
 
-        stop()
+        stop(releaseProjection = false)
         running.set(true)
         activeContext = appCtx
 
@@ -109,10 +109,15 @@ object RemoteControlSession {
         })
     }
 
-    fun stop() {
+    fun stop(context: Context? = null, releaseProjection: Boolean = true) {
         running.set(false)
         handler.removeCallbacks(statusHeartbeat)
-        ScreenCaptureService.stopLiveStream()
+        val ctx = context?.applicationContext ?: activeContext
+        if (releaseProjection) {
+            ScreenCaptureService.stopProjectionAndService(ctx)
+        } else {
+            ScreenCaptureService.stopLiveStream()
+        }
         val ws = activeSocket
         activeSocket = null
         try {
@@ -126,7 +131,7 @@ object RemoteControlSession {
             running.set(false)
             handler.removeCallbacks(statusHeartbeat)
             activeSocket = null
-            ScreenCaptureService.stopLiveStream()
+            ScreenCaptureService.stopProjectionAndService(context)
             SyncManager.sendLogAsync(context, "INFO", "Сеанс удалённого управления завершён")
         }
     }
@@ -211,7 +216,7 @@ object RemoteControlSession {
                     PolicyEngine.openAccessibilitySettings(context)
                 }
                 "stop" -> {
-                    stop()
+                    stop(context, releaseProjection = true)
                 }
             }
         } catch (_: Exception) {

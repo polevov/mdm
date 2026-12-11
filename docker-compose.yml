@@ -24,6 +24,8 @@ services:
       context: .
       dockerfile: Dockerfile.apk
     container_name: openmdm-apk-builder
+    environment:
+      - KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD:-}
     volumes:
       - ./android-agent:/workspace
       - ./data/files:/output

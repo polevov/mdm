@@ -36,7 +36,8 @@ set -euo pipefail
 mkdir -p /output /keystore
 
 KEYSTORE_PATH="/keystore/openmdm-release.jks"
-PASS_FILE="/keystore/.keystore.pass"
+PASS_FILE="/keystore/keystore.pass"
+LEGACY_PASS_FILE="/keystore/.keystore.pass"
 
 if [ ! -f "$KEYSTORE_PATH" ]; then
   echo "[OpenMDM] Generating persistent release signing keystore..."
@@ -57,8 +58,11 @@ else
     KS_PASS="$KEYSTORE_PASSWORD"
   elif [ -f "$PASS_FILE" ]; then
     KS_PASS="$(cat "$PASS_FILE")"
+  elif [ -f "$LEGACY_PASS_FILE" ]; then
+    KS_PASS="$(cat "$LEGACY_PASS_FILE")"
   else
     echo "[OpenMDM] ERROR: Keystore exists but KEYSTORE_PASSWORD or $PASS_FILE is missing." >&2
+    echo "[OpenMDM] Copy .keystore.pass from your previous folder, or delete ./data/keystore/openmdm-release.jks to generate a new key." >&2
     exit 1
   fi
 fi

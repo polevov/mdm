@@ -45,6 +45,7 @@ object SyncManager {
                 val store = ConfigStore(appCtx)
                 if (!store.isConfigured()) return@execute
                 val jpeg = ScreenCaptureService.captureScreenJpeg(appCtx)
+                    ?: RemoteControlAccessibilityService.captureScreenshotJpeg(1080, 82)
                     ?: ScreenCaptureService.captureFallbackViewJpeg()
                 if (jpeg != null) {
                     uploadScreenshot(store, jpeg)
@@ -281,33 +282,33 @@ object SyncManager {
                 sendLogAsync(context, if (ok) "INFO" else "ERROR", resultMessage)
             }
             "SCREENSHOT" -> {
-                if (ScreenCaptureService.isReady()) {
-                    val jpeg = ScreenCaptureService.captureScreenJpeg(context)
-                    if (jpeg != null) {
-                        ok = uploadScreenshot(store, jpeg)
-                        resultMessage = if (ok) "Скриншот экрана отправлен" else "Ошибка отправки скриншота"
-                    } else {
-                        ok = false
-                        resultMessage = "Не удалось захватить кадр экрана"
-                    }
+                val captured: ByteArray? = when {
+                    ScreenCaptureService.isReady() -> ScreenCaptureService.captureScreenJpeg(context)
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && RemoteControlAccessibilityService.isAvailable() ->
+                        RemoteControlAccessibilityService.captureScreenshotJpeg(1080, 82)
+                    else -> null
+                }
+
+                if (captured != null) {
+                    ok = uploadScreenshot(store, captured)
+                    resultMessage = if (ok) "Скриншот экрана отправлен" else "Ошибка отправки скриншота"
                 } else {
-                    // Fallback: capture active launcher window if visible, or prompt 1-tap MediaProjection consent
-                    val fallback = ScreenCaptureService.captureFallbackViewJpeg()
-                    if (fallback != null) {
-                        ok = uploadScreenshot(store, fallback)
-                        resultMessage = if (ok) {
-                            "Снят экран OpenMDM (для съёмки поверх других приложений выдайте разрешение MediaProjection)"
+                    try {
+                        ScreenCaptureActivity.requestPermission(context, captureImmediately = true)
+                        ok = true
+                        resultMessage = "Запущен захват скриншота экрана"
+                    } catch (_: Exception) {
+                        val fallback = ScreenCaptureService.captureFallbackViewJpeg()
+                        if (fallback != null) {
+                            ok = uploadScreenshot(store, fallback)
+                            resultMessage = if (ok) {
+                                "Снят экран OpenMDM (включите Accessibility или MediaProjection для съёмки поверх других приложений)"
+                            } else {
+                                "Ошибка отправки скриншота"
+                            }
                         } else {
-                            "Ошибка отправки скриншота"
-                        }
-                    } else {
-                        try {
-                            ScreenCaptureActivity.requestPermission(context, captureImmediately = true)
-                            ok = true
-                            resultMessage = "Запрошено разрешение MediaProjection на экране ТСД"
-                        } catch (e: Exception) {
                             ok = false
-                            resultMessage = "Требуется разрешение на скриншоты в меню администратора ТСД"
+                            resultMessage = "Требуется разрешение на скриншоты на ТСД"
                         }
                     }
                 }

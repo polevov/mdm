@@ -65,11 +65,11 @@ class ScreenCaptureService : Service() {
                     val runnable = Runnable {
                         pendingAction = null
                         if (projection != null) {
-                            RemoteControlSession.start(appCtx)
+                            RemoteControlSession.onMediaProjectionReady(appCtx)
                         }
                     }
                     pendingAction = runnable
-                    mainHandler.postDelayed(runnable, 350L)
+                    mainHandler.postDelayed(runnable, 150L)
                 } else if (captureNow) {
                     val runnable = Runnable {
                         pendingAction = null
@@ -308,14 +308,17 @@ class ScreenCaptureService : Service() {
                     stopLiveStream()
                 }
             } else {
-                // Fallback polling of active OpenMDM view if MediaProjection consent hasn't been granted yet
+                // Fallback polling while MediaProjection initializes (Accessibility full screen on Android 11+, or launcher view)
                 val thread = HandlerThread("openmdm-live-fallback").apply { start() }
                 val handler = Handler(thread.looper)
                 liveThread = thread
+                val clampedMax = maxWidth.coerceIn(320, 1080)
+                val q = jpegQuality.coerceIn(25, 90)
                 val pump = object : Runnable {
                     override fun run() {
                         if (!streamActive.get()) return
-                        val jpg = captureFallbackViewJpeg(jpegQuality.coerceIn(25, 90))
+                        val jpg = RemoteControlAccessibilityService.captureScreenshotJpeg(clampedMax, q)
+                            ?: captureFallbackViewJpeg(q)
                         if (jpg != null) onFrame(jpg)
                         if (streamActive.get()) {
                             handler.postDelayed(this, minFrameIntervalMs.coerceAtLeast(350L))

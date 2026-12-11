@@ -14,6 +14,8 @@ class ScreenCaptureActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
         captureNow = intent.getBooleanExtra(EXTRA_CAPTURE_NOW, false)
         startRemote = intent.getBooleanExtra(EXTRA_START_REMOTE, false)
 
@@ -40,7 +42,13 @@ class ScreenCaptureActivity : Activity() {
         } else {
             SyncManager.sendLogAsync(this, "WARN", "Разрешение MediaProjection отклонено на ТСД")
         }
+        try {
+            moveTaskToBack(true)
+        } catch (_: Exception) {
+        }
         finish()
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
     }
 
     companion object {

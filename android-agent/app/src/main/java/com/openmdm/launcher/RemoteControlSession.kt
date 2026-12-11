@@ -60,6 +60,17 @@ object RemoteControlSession {
         }
     }
 
+    fun onMediaProjectionReady(context: Context) {
+        val appCtx = context.applicationContext
+        val ws = activeSocket
+        if (running.get() && ws != null) {
+            startFramePump(appCtx, ws)
+            sendStatus(appCtx, ws)
+        } else {
+            start(appCtx)
+        }
+    }
+
     fun start(context: Context) {
         val appCtx = context.applicationContext
         val store = ConfigStore(appCtx)

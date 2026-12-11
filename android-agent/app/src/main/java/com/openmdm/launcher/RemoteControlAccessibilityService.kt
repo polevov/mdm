@@ -5,14 +5,21 @@ import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Path
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class RemoteControlAccessibilityService : AccessibilityService() {
 
@@ -138,5 +145,62 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             private set
 
         fun isAvailable(): Boolean = instance != null
+
+        fun captureScreenshotJpeg(maxWidth: Int = 1080, quality: Int = 82): ByteArray? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+            if (Looper.myLooper() == Looper.getMainLooper()) return null
+            val service = instance ?: return null
+
+            val latch = CountDownLatch(1)
+            val resultRef = AtomicReference<ByteArray?>(null)
+            try {
+                service.takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    service.mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            try {
+                                val hwBuf = screenshot.hardwareBuffer
+                                val colorSpace = screenshot.colorSpace
+                                val hwBmp = Bitmap.wrapHardwareBuffer(hwBuf, colorSpace)
+                                hwBuf.close()
+                                if (hwBmp != null) {
+                                    val swBmp = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                    hwBmp.recycle()
+                                    if (swBmp != null) {
+                                        val clampedMax = maxWidth.coerceIn(320, 1440)
+                                        val finalBmp = if (swBmp.width > clampedMax) {
+                                            val scale = clampedMax.toFloat() / swBmp.width
+                                            val scaledH = (swBmp.height * scale).toInt().coerceAtLeast(1)
+                                            Bitmap.createScaledBitmap(swBmp, clampedMax, scaledH, true).also {
+                                                if (it !== swBmp) swBmp.recycle()
+                                            }
+                                        } else {
+                                            swBmp
+                                        }
+                                        val out = ByteArrayOutputStream()
+                                        finalBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(25, 95), out)
+                                        finalBmp.recycle()
+                                        resultRef.set(out.toByteArray())
+                                    }
+                                }
+                            } catch (_: Exception) {
+                            } finally {
+                                latch.countDown()
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            latch.countDown()
+                        }
+                    }
+                )
+            } catch (_: Exception) {
+                return null
+            }
+
+            latch.await(3, TimeUnit.SECONDS)
+            return resultRef.get()
+        }
     }
 }
